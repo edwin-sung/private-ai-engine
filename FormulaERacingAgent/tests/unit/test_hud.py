@@ -16,6 +16,40 @@ RESULT_TEXT = (
     "Hits taken1Regen38%Running time88.3 sExecution97%or press space to retry"
 )
 
+PENDING_PREFIX = (
+    "Verifying... Your previous leaderboard result stays unchanged until acceptance."
+)
+EMPTY_CALIAS = "Battery empty in CalaisBattery empty (0%). The car rolled to a halt."
+
+
+@pytest.mark.parametrize("prefix", [PENDING_PREFIX, "Run verified and saved."])
+def test_observed_charge_empty_evidence_is_separate_from_verification_and_hits(prefix):
+    result = parse_visible_result(
+        prefix + EMPTY_CALIAS + "Run telemetryHits taken1"
+    )
+    assert result.observed_end_reason == "charge_empty"
+    assert result.telemetry.hits_taken == 1
+    assert result.verification == ("pending" if prefix == PENDING_PREFIX else "verified")
+
+
+def test_observed_end_reason_accepts_visible_spacing_between_result_fields():
+    result = parse_visible_result(
+        PENDING_PREFIX + "\nBattery empty in Calais\nBattery empty (0%). The car rolled to a halt."
+    )
+    assert result.observed_end_reason == "charge_empty"
+
+
+@pytest.mark.parametrize("text", [
+    "Previous result: " + EMPTY_CALIAS,
+    PENDING_PREFIX + "Battery empty in Calais",
+    PENDING_PREFIX + "Battery empty in DoverBattery empty (0%). The car rolled to a halt.",
+    PENDING_PREFIX + EMPTY_CALIAS + EMPTY_CALIAS,
+    "Run verified and saved.Verifying..." + EMPTY_CALIAS,
+    PENDING_PREFIX + "Battery empty in CalaisBattery empty (10%). The car rolled to a halt.",
+])
+def test_unrecognized_or_ambiguous_end_evidence_is_unknown(text):
+    assert parse_visible_result(text).observed_end_reason is None
+
 
 def test_parses_observed_result_telemetry_and_verification():
     result = parse_visible_result(RESULT_TEXT)
@@ -236,10 +270,12 @@ class FakePage:
 
 def test_result_reader_uses_only_visible_result_overlay():
     page = FakePage(text=RESULT_TEXT)
-    page.overlays["#fc-result"].text = RESULT_TEXT
+    page.overlays["#fc-result"].text = PENDING_PREFIX + EMPTY_CALIAS
     assert read_visible_result(page) is None
     page.overlays["#fc-result"].visible = True
-    assert read_visible_result(page).verification == "verified"
+    result = read_visible_result(page)
+    assert result.verification == "pending"
+    assert result.observed_end_reason == "charge_empty"
 
 
 def test_result_reader_propagates_visible_result_read_failures():

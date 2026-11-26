@@ -16,10 +16,16 @@ from playwright.sync_api import sync_playwright
 
 from formula_e_agent.browser.session import GameAccessError, attach_to_game
 from formula_e_agent.experiments.runner import (
+    SetupCombination,
+    SetupOptions,
+    compare_policy_snapshots,
+    create_experiment_candidate,
     evaluate_policy_attempts,
     link_recorded_race_to_experiment,
     rank_recorded_races,
+    record_experiment_proposal,
     record_policy_evaluation,
+    select_single_variable_experiments,
 )
 from formula_e_agent.experiments.setup_recommender import compare_setups
 from formula_e_agent.perception.game_state import (
@@ -31,10 +37,15 @@ from formula_e_agent.perception.game_state import (
 from formula_e_agent.perception.recognizer import (
     find_possible_barriers,
     find_possible_cones,
+    find_possible_player_appearances,
     find_possible_surge_strips,
     find_possible_tyres,
 )
-from formula_e_agent.perception.validation import evaluate_moment_accuracy, parse_annotated_moments
+from formula_e_agent.perception.validation import (
+    evaluate_moment_accuracy,
+    measure_detector,
+    parse_annotated_moments,
+)
 from formula_e_agent.persistence.database import open_database
 from formula_e_agent.persistence.repository import (
     load_car_configuration,
@@ -42,10 +53,12 @@ from formula_e_agent.persistence.repository import (
     load_game_catalogue,
     load_policy_ancestry,
     load_policy_evaluation_snapshots,
+    load_road_feature_observations,
     load_setup_evaluation,
     load_setup_measurements,
     save_game_catalogue,
 )
+from formula_e_agent.reporting.summaries import load_policy_progress
 from formula_e_agent.strategy.layout_model import compare_recorded_layouts
 
 
@@ -84,22 +97,24 @@ def _catalogue(previous_id: str | None) -> int:
     return 0
 
 
-def _inspect_frame(path: Path, lane_edges: tuple[int, int, int, int]) -> int:
-    try:
-        encoded = path.read_bytes()
-    except OSError as error:
-        print(f"formula-e-agent: cannot read frame: {error}", file=sys.stderr)
-        return 2
+def _read_offline_image(path: Path) -> np.ndarray:
+    encoded = path.read_bytes()
     if not encoded:
-        print("formula-e-agent: frame image is empty.", file=sys.stderr)
-        return 2
+        raise ValueError(f"Image is empty: {path}")
     try:
         image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
     except cv2.error as error:
-        print(f"formula-e-agent: cannot decode frame: {error}", file=sys.stderr)
-        return 2
+        raise ValueError(f"Cannot decode image: {path}") from error
     if image is None:
-        print("formula-e-agent: frame image could not be decoded.", file=sys.stderr)
+        raise ValueError(f"Cannot decode image: {path}")
+    return image
+
+
+def _inspect_frame(path: Path, lane_edges: tuple[int, int, int, int]) -> int:
+    try:
+        image = _read_offline_image(path)
+    except (OSError, ValueError) as error:
+        print(f"formula-e-agent: cannot read frame: {error}", file=sys.stderr)
         return 2
     try:
         candidates = (
@@ -131,6 +146,28 @@ def _inspect_frame(path: Path, lane_edges: tuple[int, int, int, int]) -> int:
     return 0
 
 
+def _inspect_player(path: Path, template_path: Path, threshold: float) -> int:
+    try:
+        image = _read_offline_image(path)
+        template = _read_offline_image(template_path)
+        result = find_possible_player_appearances(image, template, threshold=threshold)
+    except (OSError, ValueError, cv2.error) as error:
+        print(f"formula-e-agent: cannot inspect player appearance: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "image_size": {"width": image.shape[1], "height": image.shape[0]},
+        "template_size": {"width": template.shape[1], "height": template.shape[0]},
+        "threshold": threshold,
+        "appearance": asdict(result),
+        "warning": (
+            "Experimental template matches only: other objects can match and the player can be missed. "
+            "Nearby matches are suppressed and results are capped at ten. The template must match the "
+            "image scale; this cannot establish identity, lane, frame freshness or safety. Do not use for driving."
+        ),
+    }, indent=2, allow_nan=False))
+    return 0
+
+
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
@@ -153,6 +190,33 @@ def _evaluate_perception(path: Path) -> int:
             "Scores supplied annotations and observations only; it does not run perception, verify "
             "annotations, sample independence or representativeness, establish SC-003, or measure "
             "SC-010 update rate and action freshness. Do not use for driving."
+        ),
+    }, indent=2, allow_nan=False))
+    return 0
+
+
+def _measure_detector(path: Path, overlap: float) -> int:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+        frames = measure_detector(data, base_path=path.parent, minimum_overlap=overlap)
+    except (OSError, UnicodeError, ValueError) as error:
+        print(f"formula-e-agent: cannot measure detector: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "kind": data["kind"],
+        "minimum_horizontal_iou": overlap,
+        "frames": [asdict(frame) for frame in frames],
+        "totals": {
+            "matches": sum(len(frame.comparison.matches) for frame in frames),
+            "misses": sum(len(frame.comparison.missed_annotations) for frame in frames),
+            "false_positives": sum(len(frame.comparison.false_positive_detections) for frame in frames),
+            "ambiguous_annotations": sum(len(frame.comparison.ambiguous_annotations) for frame in frames),
+            "ambiguous_detections": sum(len(frame.comparison.ambiguous_detections) for frame in frames),
+        },
+        "warning": (
+            "Results cover only the selected detector and supplied annotations; ambiguous matches are not "
+            "classified as misses or false positives. Sample provenance and independence are not verified. "
+            "This does not establish SC-003 or SC-010 and cannot authorize driving."
         ),
     }, indent=2, allow_nan=False))
     return 0
@@ -223,6 +287,39 @@ def _rank_races(
     return 0 if ranking.ranked else 2
 
 
+def _road_feature_evidence(race_id: str) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: race database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        with closing(open_database(path)) as connection:
+            connection.execute("BEGIN")
+            race = connection.execute(
+                """SELECT race_id, configuration_id, policy_version_id, status, end_reason,
+                          game_verified, hits_taken, target_distance
+                   FROM races WHERE race_id = ?""",
+                (race_id,),
+            ).fetchone()
+            if race is None:
+                raise LookupError(f"Race not found: {race_id}")
+            observations = load_road_feature_observations(connection, race_id)
+            output = json.dumps({
+                "race": dict(race),
+                "observations": [asdict(item) for item in observations],
+                "warning": (
+                    "These are recorded observations and caller-supplied effects, not proof of causation "
+                    "or benefit. Missing observations or effects do not establish absence or zero. "
+                    "Do not use this report to authorize driving."
+                ),
+            }, indent=2, allow_nan=False)
+    except (LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot load road feature evidence: {error}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
+
+
 def _compare_layouts(first: str, second: str, tolerance_km: float) -> int:
     path = default_database_path()
     if not path.is_file():
@@ -243,6 +340,82 @@ def _compare_layouts(first: str, second: str, tolerance_km: float) -> int:
         }, indent=2, allow_nan=False)
     except (LookupError, ValueError, sqlite3.Error) as error:
         print(f"formula-e-agent: cannot compare layouts: {error}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
+
+
+def _plan_experiment(manifest_path: Path) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: experiment database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+        required = {"baseline_configuration_id", "options", "candidate", "candidate_previously_poor", "rationale"}
+        if not isinstance(data, dict) or not required <= data.keys() or data.keys() - (
+            required | {"policy_version_id", "retest_reason"}
+        ):
+            raise ValueError("Experiment manifest has missing or unrecognized fields.")
+        dimensions = ("power_delivery", "aerodynamics", "tyres_and_chassis")
+        options_data, candidate_data = data["options"], data["candidate"]
+        if (
+            not isinstance(options_data, dict) or set(options_data) != set(dimensions)
+            or not isinstance(candidate_data, dict) or set(candidate_data) != set(dimensions)
+            or any(not isinstance(options_data[field], list) for field in dimensions)
+            or any(not isinstance(candidate_data[field], str) for field in dimensions)
+        ):
+            raise ValueError("Options and candidate must provide all three setup dimensions.")
+        poor = data["candidate_previously_poor"]
+        reason = data.get("retest_reason")
+        if type(poor) is not bool:
+            raise ValueError("candidate_previously_poor must be explicitly true or false.")
+        if poor and (not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("A previously poor candidate requires a retest reason.")
+        if not poor and reason is not None:
+            raise ValueError("A retest reason is only valid for a previously poor candidate.")
+        baseline_id = data["baseline_configuration_id"]
+        if not isinstance(baseline_id, str) or not baseline_id.strip():
+            raise ValueError("Baseline configuration identifier must be nonempty.")
+        candidate = SetupCombination(
+            candidate_data["power_delivery"], candidate_data["aerodynamics"],
+            candidate_data["tyres_and_chassis"],
+        )
+        options = SetupOptions(
+            options_data["power_delivery"], options_data["aerodynamics"],
+            options_data["tyres_and_chassis"],
+        )
+        with closing(open_database(path)) as connection:
+            baseline = load_car_configuration(connection, baseline_id)
+            original = SetupCombination(
+                baseline.energy_settings.get("power_delivery"),
+                baseline.component_settings.get("aerodynamics"),
+                baseline.component_settings.get("tyres_and_chassis"),
+            )
+            selection = select_single_variable_experiments(
+                options, original,
+                poor_combinations=(candidate,) if poor else (),
+                retest_reasons={candidate: reason} if poor else None,
+            )
+            proposal = next((item for item in selection.proposed if item.combination == candidate), None)
+            if proposal is None:
+                raise ValueError("Candidate must be an allowed single-variable change.")
+            experiment_id = str(uuid4())
+            record_experiment_proposal(
+                connection, experiment_id=experiment_id, baseline_configuration_id=baseline_id,
+                created_at=datetime.now(timezone.utc).isoformat(), proposal=proposal,
+                rationale=data["rationale"], policy_version_id=data.get("policy_version_id"),
+            )
+            summary = load_experiment_summary(connection, experiment_id)
+        output = json.dumps({
+            "experiment": asdict(summary),
+            "warning": (
+                "Option availability and poor classification are caller-supplied, not verified from race evidence. "
+                "This local plan does not verify the baseline was fitted, fit a setup or start a race."
+            ),
+        }, indent=2, allow_nan=False)
+    except (OSError, UnicodeError, LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot plan experiment: {error}", file=sys.stderr)
         return 2
     print(output)
     return 0
@@ -286,6 +459,32 @@ def _link_experiment_race(experiment_id: str, race_id: str) -> int:
     return 0
 
 
+def _create_experiment_candidate(experiment_id: str) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: experiment database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        with closing(open_database(path)) as connection:
+            candidate = create_experiment_candidate(
+                connection, experiment_id,
+                configuration_id=str(uuid4()), created_at=datetime.now(timezone.utc).isoformat(),
+            )
+        output = json.dumps({
+            "experiment_id": experiment_id,
+            "candidate": asdict(candidate),
+            "warning": (
+                "This is a local proposal only; it is not fitted, does not verify the baseline, "
+                "and does not change the game or start a race."
+            ),
+        }, indent=2, allow_nan=False)
+    except (LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot create experiment candidate: {error}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
+
+
 def _evaluate_policy(
     policy: str, configuration: str, attempts: Sequence[str], *, save: bool = False
 ) -> int:
@@ -318,6 +517,52 @@ def _evaluate_policy(
         output["snapshot_id"] = snapshot.snapshot_id
     print(json.dumps(output, indent=2, allow_nan=False))
     return 0 if evaluation["clean_run_rate"] is not None else 2
+
+
+def _compare_policy_snapshots(baseline: str, candidate: str) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: race database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        with closing(open_database(path)) as connection:
+            comparison = compare_policy_snapshots(connection, baseline, candidate)
+        output = json.dumps({
+            "comparison": asdict(comparison),
+            "warning": (
+                "Snapshots use selected attempts that may overlap or be unrepresentative. Matching configuration "
+                "IDs, targets and methods do not establish comparable conditions, a fitted setup or learning. "
+                "Policy metadata reflects the current record, not necessarily its state at evaluation time."
+            ),
+        }, indent=2, allow_nan=False)
+    except (LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot compare policy snapshots: {error}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
+
+
+def _policy_progress(policy: str, configuration: str) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: race database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        with closing(open_database(path)) as connection:
+            progress = load_policy_progress(connection, policy, configuration)
+        output = json.dumps({
+            "progress": asdict(progress),
+            "warning": (
+                "Snapshots use selected attempts that may overlap or be unrepresentative. "
+                "Route targets can differ; matching configuration IDs do not prove comparable conditions "
+                "or learning. Policy metadata reflects current records, not evaluation-time values."
+            ),
+        }, indent=2, allow_nan=False)
+    except (LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot load policy progress: {error}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
 
 
 def _policy_history(policy: str) -> int:
@@ -370,19 +615,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar=("TOP", "DIVIDER1", "DIVIDER2", "BOTTOM"),
         help="four calibrated lane boundaries in image pixels",
     )
+    player_parser = commands.add_parser(
+        "inspect-player", help="find template appearance matches in an offline track crop"
+    )
+    player_parser.add_argument("image", type=Path, help="path to a track-crop image")
+    player_parser.add_argument("template", type=Path, help="path to a same-scale player appearance crop")
+    player_parser.add_argument(
+        "--threshold", type=float, required=True,
+        help="minimum normalized correlation, greater than 0 and at most 1",
+    )
     perception_parser = commands.add_parser(
         "evaluate-perception", help="score supplied annotated moments offline"
     )
     perception_parser.add_argument("sample", type=Path, help="path to annotated moments JSON")
+    detector_parser = commands.add_parser(
+        "measure-detector", help="measure one experimental detector on annotated offline track crops"
+    )
+    detector_parser.add_argument("sample", type=Path, help="path to detector annotations JSON")
+    detector_parser.add_argument(
+        "--overlap", type=float, required=True,
+        help="minimum horizontal intersection-over-union, greater than 0 and at most 1",
+    )
     comparison_parser = commands.add_parser(
         "compare-setups",
         help="compare saved controlled measurements offline",
     )
     comparison_parser.add_argument("evaluation_id", help="saved setup evaluation identifier")
+    plan_parser = commands.add_parser(
+        "plan-experiment", help="record an explicitly specified setup experiment offline"
+    )
+    plan_parser.add_argument("manifest", type=Path, help="local JSON proposal and caller-supplied evidence")
     experiment_parser = commands.add_parser(
         "experiment-summary", help="show a saved experiment and its linked race identifiers offline"
     )
     experiment_parser.add_argument("experiment_id", help="saved experiment identifier")
+    candidate_parser = commands.add_parser(
+        "create-experiment-candidate", help="record a planned candidate configuration offline"
+    )
+    candidate_parser.add_argument("experiment_id", help="saved experiment identifier")
     link_parser = commands.add_parser(
         "link-experiment-race", help="link an existing race to a planned experiment offline"
     )
@@ -394,6 +664,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ranking_parser.add_argument("--configuration", help="restrict to a configuration identifier")
     ranking_parser.add_argument("--policy", help="restrict to a policy version identifier")
     ranking_parser.add_argument("--experiment", help="restrict to an experiment identifier")
+    feature_parser = commands.add_parser(
+        "road-feature-evidence", help="show recorded road-feature observations and effects offline"
+    )
+    feature_parser.add_argument("race_id", help="saved race identifier")
     layout_parser = commands.add_parser(
         "compare-layouts", help="compare two races' recorded road features offline"
     )
@@ -415,6 +689,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy-history", help="show saved policy evaluations and their evidence offline"
     )
     history_parser.add_argument("policy", help="policy version identifier")
+    progress_parser = commands.add_parser(
+        "policy-progress", help="show time-ordered saved evaluations across policy ancestry offline"
+    )
+    progress_parser.add_argument("policy", help="policy version identifier")
+    progress_parser.add_argument("configuration", help="configuration identifier")
+    policy_comparison_parser = commands.add_parser(
+        "compare-policy-snapshots", help="compare two explicitly selected saved evaluations offline"
+    )
+    policy_comparison_parser.add_argument("baseline", help="baseline snapshot identifier")
+    policy_comparison_parser.add_argument("candidate", help="candidate snapshot identifier")
     arguments = parser.parse_args(argv)
 
     try:
@@ -423,16 +707,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.command == "inspect-frame":
             edges = arguments.lane_edges
             return _inspect_frame(arguments.image, (edges[0], edges[1], edges[2], edges[3]))
+        if arguments.command == "inspect-player":
+            return _inspect_player(arguments.image, arguments.template, arguments.threshold)
         if arguments.command == "evaluate-perception":
             return _evaluate_perception(arguments.sample)
+        if arguments.command == "measure-detector":
+            return _measure_detector(arguments.sample, arguments.overlap)
         if arguments.command == "compare-setups":
             return _compare_setups(arguments.evaluation_id)
+        if arguments.command == "plan-experiment":
+            return _plan_experiment(arguments.manifest)
         if arguments.command == "experiment-summary":
             return _experiment_summary(arguments.experiment_id)
+        if arguments.command == "create-experiment-candidate":
+            return _create_experiment_candidate(arguments.experiment_id)
         if arguments.command == "link-experiment-race":
             return _link_experiment_race(arguments.experiment_id, arguments.race_id)
         if arguments.command == "rank-races":
             return _rank_races(arguments.configuration, arguments.policy, arguments.experiment)
+        if arguments.command == "road-feature-evidence":
+            return _road_feature_evidence(arguments.race_id)
         if arguments.command == "compare-layouts":
             return _compare_layouts(arguments.first, arguments.second, arguments.tolerance_km)
         if arguments.command == "evaluate-policy":
@@ -441,6 +735,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if arguments.command == "policy-history":
             return _policy_history(arguments.policy)
+        if arguments.command == "policy-progress":
+            return _policy_progress(arguments.policy, arguments.configuration)
+        if arguments.command == "compare-policy-snapshots":
+            return _compare_policy_snapshots(arguments.baseline, arguments.candidate)
     except GameAccessError as error:
         print(f"formula-e-agent: {error}", file=sys.stderr)
         return 2

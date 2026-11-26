@@ -2,7 +2,20 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
+from pathlib import Path
 from typing import TypeGuard
+
+import cv2
+import numpy as np
+
+from formula_e_agent.perception.game_state import TrackDetection
+from formula_e_agent.perception.recognizer import (
+    find_possible_barriers,
+    find_possible_cones,
+    find_possible_surge_strips,
+    find_possible_tyres,
+)
 
 
 @dataclass(frozen=True)
@@ -37,6 +50,143 @@ class MomentAccuracy:
     indicator_known_moments: int
     indicator_misses: int
     indicator_false_positives: int
+
+
+@dataclass(frozen=True)
+class DetectionComparison:
+    matches: tuple[tuple[int, int], ...]
+    missed_annotations: tuple[int, ...]
+    false_positive_detections: tuple[int, ...]
+    ambiguous_annotations: tuple[int, ...]
+    ambiguous_detections: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class MeasuredFrame:
+    id: str
+    annotations: tuple[TrackDetection, ...]
+    detections: tuple[TrackDetection, ...]
+    comparison: DetectionComparison
+
+
+def _valid_interval(item: TrackDetection, width: int) -> bool:
+    return (
+        isinstance(item, TrackDetection)
+        and isinstance(item.kind, str)
+        and bool(item.kind.strip())
+        and _lane(item.lane)
+        and all(
+            not isinstance(value, bool) and isinstance(value, (int, float))
+            and 0 <= value <= width
+            and (not isinstance(value, float) or math.isfinite(value))
+            for value in (item.left_x, item.right_x)
+        )
+        and item.left_x < item.right_x
+    )
+
+
+def compare_detections(
+    annotations: Sequence[TrackDetection],
+    detections: Sequence[TrackDetection],
+    *,
+    width: int,
+    minimum_overlap: float,
+) -> DetectionComparison:
+    """Compare same-kind, same-lane horizontal intervals by caller-selected IoU."""
+    if type(width) is not int or width <= 0:
+        raise ValueError("Image width must be a positive integer.")
+    if (
+        isinstance(minimum_overlap, bool)
+        or not isinstance(minimum_overlap, (int, float))
+        or not 0 < minimum_overlap <= 1
+        or (isinstance(minimum_overlap, float) and not math.isfinite(minimum_overlap))
+    ):
+        raise ValueError("Minimum overlap must be greater than zero and at most one.")
+    if any(not _valid_interval(item, width) for item in (*annotations, *detections)):
+        raise ValueError("Detection intervals must have valid kind, lane and image coordinates.")
+    annotation_edges: list[list[int]] = [[] for _ in annotations]
+    detection_edges: list[list[int]] = [[] for _ in detections]
+    for ai, annotation in enumerate(annotations):
+        for di, detection in enumerate(detections):
+            if annotation.kind != detection.kind or annotation.lane != detection.lane:
+                continue
+            intersection = max(0, min(annotation.right_x, detection.right_x) - max(annotation.left_x, detection.left_x))
+            union = max(annotation.right_x, detection.right_x) - min(annotation.left_x, detection.left_x)
+            if intersection / union >= minimum_overlap:
+                annotation_edges[ai].append(di)
+                detection_edges[di].append(ai)
+    matches = tuple(
+        (ai, edges[0]) for ai, edges in enumerate(annotation_edges)
+        if len(edges) == 1 and len(detection_edges[edges[0]]) == 1
+    )
+    matched_annotations = {ai for ai, _ in matches}
+    matched_detections = {di for _, di in matches}
+    return DetectionComparison(
+        matches=matches,
+        missed_annotations=tuple(ai for ai, edges in enumerate(annotation_edges) if not edges),
+        false_positive_detections=tuple(di for di, edges in enumerate(detection_edges) if not edges),
+        ambiguous_annotations=tuple(
+            ai for ai, edges in enumerate(annotation_edges) if edges and ai not in matched_annotations
+        ),
+        ambiguous_detections=tuple(
+            di for di, edges in enumerate(detection_edges) if edges and di not in matched_detections
+        ),
+    )
+
+
+def measure_detector(data: object, *, base_path: Path, minimum_overlap: float) -> tuple[MeasuredFrame, ...]:
+    """Run one experimental detector on explicitly annotated local track crops."""
+    detectors = {
+        "possible_cone": find_possible_cones,
+        "possible_barrier": find_possible_barriers,
+        "possible_surge_strip_segment": find_possible_surge_strips,
+        "possible_tyre_stack": find_possible_tyres,
+    }
+    if not isinstance(data, dict) or set(data) != {"kind", "frames"}:
+        raise ValueError("A detector sample requires kind and frames.")
+    kind, frames = data["kind"], data["frames"]
+    if not isinstance(kind, str) or kind not in detectors:
+        raise ValueError("The detector kind is not supported.")
+    if not isinstance(frames, list) or not frames:
+        raise ValueError("A nonempty array of frames is required.")
+    results: list[MeasuredFrame] = []
+    seen: set[str] = set()
+    for frame in frames:
+        if not isinstance(frame, dict) or set(frame) != {"id", "image", "lane_edges", "annotations"}:
+            raise ValueError("Each frame requires id, image, lane_edges and annotations.")
+        frame_id, image_name, edges, annotations = (
+            frame["id"], frame["image"], frame["lane_edges"], frame["annotations"]
+        )
+        if (
+            not isinstance(frame_id, str) or not frame_id or frame_id != frame_id.strip()
+            or frame_id in seen
+            or not isinstance(image_name, str) or not image_name or image_name != image_name.strip()
+            or not isinstance(edges, list) or len(edges) != 4 or any(type(edge) is not int for edge in edges)
+            or not isinstance(annotations, list)
+        ):
+            raise ValueError("Frame identifier, image, lane edges or annotations are invalid.")
+        seen.add(frame_id)
+        encoded = (base_path / image_name).read_bytes()
+        try:
+            image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+        except cv2.error as error:
+            raise ValueError(f"Cannot decode image for frame {frame_id}.") from error
+        if image is None:
+            raise ValueError(f"Cannot decode image for frame {frame_id}.")
+        expected: list[TrackDetection] = []
+        for annotation in annotations:
+            if not isinstance(annotation, dict) or set(annotation) != {"lane", "left_x", "right_x"}:
+                raise ValueError("Each annotation requires lane, left_x and right_x.")
+            expected.append(TrackDetection(
+                kind=kind, lane=annotation["lane"],
+                left_x=annotation["left_x"], right_x=annotation["right_x"],
+            ))
+        candidates = detectors[kind](image, lane_edges=(edges[0], edges[1], edges[2], edges[3]))
+        comparison = compare_detections(
+            expected, candidates, width=image.shape[1], minimum_overlap=minimum_overlap
+        )
+        results.append(MeasuredFrame(frame_id, tuple(expected), candidates, comparison))
+    return tuple(results)
 
 
 def _lane(value: object) -> TypeGuard[int]:

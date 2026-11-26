@@ -14,12 +14,18 @@ from uuid import uuid4
 
 from formula_e_agent.control.run_guard import RunSafetyContext, assess_run_safety
 from formula_e_agent.persistence.repository import (
+    CarConfiguration,
     DrivingDecision,
+    ExperimentSummary,
     PolicyEvaluationSnapshot,
+    PolicyVersion,
     SetupMeasurement,
     insert_policy_evaluation_snapshot,
+    insert_car_configuration,
     load_car_configuration,
     load_experiment_summary,
+    load_policy_evaluation_snapshot,
+    load_policy_version,
     load_setup_evaluation,
     save_driving_decision,
     save_setup_measurements,
@@ -254,9 +260,24 @@ class PolicyEvaluation:
     ranking: RaceRanking
 
 
+@dataclass(frozen=True)
+class PolicySnapshotComparison:
+    baseline_snapshot_id: str
+    candidate_snapshot_id: str
+    baseline_policy: PolicyVersion
+    candidate_policy: PolicyVersion
+    baseline: PolicyEvaluation
+    candidate: PolicyEvaluation
+    target_distance: float | None
+    clean_run_rate_delta: float | None
+    best_distance_delta: float | None
+    best_time_delta: float | None
+
+
 _RACE_FIELDS = """race_id, configuration_id, policy_version_id, status, end_reason,
                   started_at, ended_at, game_verified, hits_taken, distance_completed,
                   duration_seconds, target_distance"""
+_POLICY_EVALUATION_METHOD = "clean-verified-v1"
 
 
 def _race_timestamp(value: object) -> datetime | None:
@@ -286,10 +307,10 @@ def rank_recorded_races(
              AND (? IS NULL OR experiment_id = ?)""",
         (configuration_id, configuration_id, policy_version_id, policy_version_id, experiment_id, experiment_id),
     ).fetchall()
-    return _rank_race_rows(rows)
+    return _rank_race_rows([dict(row) for row in rows])
 
 
-def _rank_race_rows(rows: Sequence[sqlite3.Row]) -> RaceRanking:
+def _rank_race_rows(rows: Sequence[Mapping[str, Any]]) -> RaceRanking:
     ranked: list[RankedRace] = []
     excluded: list[ExcludedRace] = []
     for row in rows:
@@ -364,7 +385,14 @@ def evaluate_policy_attempts(
     if not set(attempt_ids).issubset(by_id):
         raise ValueError("An attempt is missing or belongs to a different policy or configuration.")
     selected_ids = tuple(sorted(attempt_ids))
-    selected = [by_id[identifier] for identifier in selected_ids]
+    selected = [dict(by_id[identifier]) for identifier in selected_ids]
+    return _evaluate_selected_policy_rows(policy_version_id, configuration_id, selected)
+
+
+def _evaluate_selected_policy_rows(
+    policy_version_id: str, configuration_id: str, selected: Sequence[Mapping[str, Any]],
+) -> PolicyEvaluation:
+    selected_ids = tuple(row["race_id"] for row in selected)
     targets = [row["target_distance"] for row in selected]
     if any(not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0 for value in targets):
         raise ValueError("An attempt has an invalid target distance.")
@@ -377,6 +405,76 @@ def evaluate_policy_attempts(
     rate = clean / started if started and not unknown else None
     return PolicyEvaluation(
         policy_version_id, configuration_id, selected_ids, started, unknown, clean, rate, ranking
+    )
+
+
+def replay_policy_snapshot(snapshot: PolicyEvaluationSnapshot) -> tuple[PolicyEvaluation, float | None]:
+    """Recompute a supported snapshot from its stored attempt evidence."""
+    if snapshot.method_version != _POLICY_EVALUATION_METHOD:
+        raise ValueError("Cannot replay unsupported policy evaluation method.")
+    rows = snapshot.attempt_evidence
+    fields = {field.strip() for field in _RACE_FIELDS.split(",")}
+    if any(
+        set(row) != fields
+        or not isinstance(row["race_id"], str) or not row["race_id"].strip()
+        or row["policy_version_id"] != snapshot.policy_version_id
+        or row["configuration_id"] != snapshot.configuration_id
+        for row in rows
+    ):
+        raise ValueError("Policy snapshot evidence is invalid.")
+    ids = [row["race_id"] for row in rows]
+    if len(set(ids)) != len(ids) or ids != sorted(ids):
+        raise ValueError("Policy snapshot evidence has duplicate or unordered attempts.")
+    evaluation = _evaluate_selected_policy_rows(snapshot.policy_version_id, snapshot.configuration_id, rows)
+    expected = json.dumps(asdict(evaluation), sort_keys=True, allow_nan=False)
+    actual = json.dumps(snapshot.evaluation, sort_keys=True, allow_nan=False)
+    if expected != actual:
+        raise ValueError("Policy snapshot evaluation does not match its saved evidence.")
+    return evaluation, rows[0]["target_distance"] if rows else None
+
+
+def compare_policy_snapshots(
+    connection: sqlite3.Connection, baseline_id: str, candidate_id: str,
+) -> PolicySnapshotComparison:
+    """Compare explicit snapshots without claiming their conditions are comparable."""
+    if any(not isinstance(value, str) or not value.strip() for value in (baseline_id, candidate_id)):
+        raise ValueError("Both snapshot identifiers must be nonempty.")
+    if baseline_id == candidate_id:
+        raise ValueError("Policy snapshots must be distinct.")
+    connection.execute("SAVEPOINT compare_policy_snapshots")
+    try:
+        baseline = load_policy_evaluation_snapshot(connection, baseline_id)
+        candidate = load_policy_evaluation_snapshot(connection, candidate_id)
+        baseline_policy = load_policy_version(connection, baseline.policy_version_id)
+        candidate_policy = load_policy_version(connection, candidate.policy_version_id)
+    except BaseException:
+        connection.execute("ROLLBACK TO SAVEPOINT compare_policy_snapshots")
+        connection.execute("RELEASE SAVEPOINT compare_policy_snapshots")
+        raise
+    connection.execute("RELEASE SAVEPOINT compare_policy_snapshots")
+    if baseline.configuration_id != candidate.configuration_id:
+        raise ValueError("Cannot compare snapshots with different configurations.")
+    if baseline.method_version != _POLICY_EVALUATION_METHOD or candidate.method_version != baseline.method_version:
+        raise ValueError("Cannot compare unsupported or different evaluation methods.")
+
+    first, first_target = replay_policy_snapshot(baseline)
+    second, second_target = replay_policy_snapshot(candidate)
+    targets = (first_target, second_target)
+    if targets[0] is not None and targets[1] is not None and targets[0] != targets[1]:
+        raise ValueError("Cannot compare snapshots with different target distances.")
+    first_best = first.ranking.ranked[0] if first.ranking.ranked else None
+    second_best = second.ranking.ranked[0] if second.ranking.ranked else None
+    return PolicySnapshotComparison(
+        baseline_id, candidate_id,
+        baseline_policy, candidate_policy,
+        first, second, targets[0] if None not in targets else None,
+        None if first.clean_run_rate is None or second.clean_run_rate is None
+        else second.clean_run_rate - first.clean_run_rate,
+        None if first_best is None or second_best is None
+        else second_best.distance_completed - first_best.distance_completed,
+        None if first_best is None or second_best is None
+        or first_best.distance_completed != second_best.distance_completed
+        else second_best.duration_seconds - first_best.duration_seconds,
     )
 
 
@@ -417,7 +515,7 @@ def record_policy_evaluation(
             policy_version_id=policy_version_id,
             configuration_id=configuration_id,
             created_at=timestamp.isoformat(timespec="microseconds"),
-            method_version="clean-verified-v1",
+            method_version=_POLICY_EVALUATION_METHOD,
             evaluation=evaluation_data,
             attempt_evidence=tuple(by_id[identifier] for identifier in evaluation.attempt_ids),
         )
@@ -782,6 +880,92 @@ def record_experiment_proposal(
     connection.execute("RELEASE SAVEPOINT record_experiment_proposal")
 
 
+def _experiment_configuration_targets(
+    connection: sqlite3.Connection, experiment: ExperimentSummary,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    parameters = experiment.changed_parameters
+    snapshot = parameters.get("baseline_configuration")
+    if not isinstance(snapshot, dict) or set(snapshot) != {"component_settings", "energy_settings"}:
+        raise ValueError("Experiment has no complete baseline configuration snapshot.")
+    components = snapshot["component_settings"]
+    energy = snapshot["energy_settings"]
+    if not isinstance(components, dict) or not isinstance(energy, dict):
+        raise ValueError("Experiment baseline configuration snapshot is invalid.")
+    baseline = load_car_configuration(connection, experiment.baseline_configuration_id)
+    if baseline.component_settings != components or baseline.energy_settings != energy:
+        raise ValueError("Stored baseline configuration differs from the experiment snapshot.")
+    dimension = parameters.get("dimension")
+    original_value = parameters.get("original_value")
+    candidate_value = parameters.get("candidate_value")
+    if (
+        dimension not in ("power_delivery", "aerodynamics", "tyres_and_chassis")
+        or not isinstance(original_value, str) or not original_value.strip()
+        or not isinstance(candidate_value, str) or not candidate_value.strip()
+        or candidate_value == original_value
+    ):
+        raise ValueError("Experiment configuration change is invalid.")
+    original = {
+        "power_delivery": energy.get("power_delivery"),
+        "aerodynamics": components.get("aerodynamics"),
+        "tyres_and_chassis": components.get("tyres_and_chassis"),
+    }
+    if any(not isinstance(value, str) or not value.strip() for value in original.values()):
+        raise ValueError("Experiment baseline setup is incomplete.")
+    if original[dimension] != original_value or parameters.get("baseline_setup") != original:
+        raise ValueError("Experiment baseline setup does not match its change.")
+    candidate = dict(original)
+    candidate[dimension] = candidate_value
+    if parameters.get("candidate_setup") != candidate:
+        raise ValueError("Experiment candidate setup does not match its change.")
+    candidate_components = dict(components)
+    candidate_energy = dict(energy)
+    if dimension == "power_delivery":
+        candidate_energy[dimension] = candidate_value
+    else:
+        candidate_components[dimension] = candidate_value
+    return components, energy, candidate_components, candidate_energy
+
+
+def create_experiment_candidate(
+    connection: sqlite3.Connection,
+    experiment_id: str,
+    *,
+    configuration_id: str,
+    created_at: str,
+) -> CarConfiguration:
+    """Create a local proposal record; do not fit the setup or start a run."""
+    for identifier in (experiment_id, configuration_id):
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("Experiment and configuration identifiers must be nonempty.")
+    timestamp = _race_timestamp(created_at)
+    if timestamp is None or timestamp.utcoffset() is None:
+        raise ValueError("Candidate creation time must be an ISO timestamp with timezone.")
+    connection.execute("SAVEPOINT create_experiment_candidate")
+    try:
+        experiment = load_experiment_summary(connection, experiment_id)
+        if experiment.status not in ("planned", "running"):
+            raise ValueError("Experiment status must be planned or running to create a candidate.")
+        experiment_time = _race_timestamp(experiment.created_at)
+        if experiment_time is None or experiment_time.utcoffset() is None or timestamp < experiment_time:
+            raise ValueError("Candidate creation time must not precede the experiment.")
+        _, _, components, energy = _experiment_configuration_targets(connection, experiment)
+        candidate = CarConfiguration(
+            configuration_id=configuration_id,
+            created_at=timestamp.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+            component_settings=components,
+            energy_settings=energy,
+            source="experiment",
+            notes=f"Planned candidate for experiment {experiment_id}; not proof of fitting.",
+        )
+        insert_car_configuration(connection, candidate)
+    except BaseException:
+        connection.execute("ROLLBACK TO SAVEPOINT create_experiment_candidate")
+        connection.execute("RELEASE SAVEPOINT create_experiment_candidate")
+        raise
+    connection.execute("RELEASE SAVEPOINT create_experiment_candidate")
+    return candidate
+
+
 def link_recorded_race_to_experiment(
     connection: sqlite3.Connection, experiment_id: str, race_id: str,
 ) -> None:
@@ -805,46 +989,9 @@ def link_recorded_race_to_experiment(
         if row["policy_version_id"] != experiment.policy_version_id:
             raise ValueError("Race and experiment policy references do not match.")
 
-        parameters = experiment.changed_parameters
-        snapshot = parameters.get("baseline_configuration")
-        if not isinstance(snapshot, dict) or set(snapshot) != {"component_settings", "energy_settings"}:
-            raise ValueError("Experiment has no complete baseline configuration snapshot.")
-        components = snapshot["component_settings"]
-        energy = snapshot["energy_settings"]
-        if not isinstance(components, dict) or not isinstance(energy, dict):
-            raise ValueError("Experiment baseline configuration snapshot is invalid.")
-        baseline = load_car_configuration(connection, experiment.baseline_configuration_id)
-        if baseline.component_settings != components or baseline.energy_settings != energy:
-            raise ValueError("Stored baseline configuration differs from the experiment snapshot.")
-        dimension = parameters.get("dimension")
-        original_value = parameters.get("original_value")
-        candidate_value = parameters.get("candidate_value")
-        if (
-            dimension not in ("power_delivery", "aerodynamics", "tyres_and_chassis")
-            or not isinstance(original_value, str) or not original_value.strip()
-            or not isinstance(candidate_value, str) or not candidate_value.strip()
-            or candidate_value == original_value
-        ):
-            raise ValueError("Experiment configuration change is invalid.")
-        original = {
-            "power_delivery": energy.get("power_delivery"),
-            "aerodynamics": components.get("aerodynamics"),
-            "tyres_and_chassis": components.get("tyres_and_chassis"),
-        }
-        if any(not isinstance(value, str) or not value.strip() for value in original.values()):
-            raise ValueError("Experiment baseline setup is incomplete.")
-        if original[dimension] != original_value or parameters.get("baseline_setup") != original:
-            raise ValueError("Experiment baseline setup does not match its change.")
-        candidate = dict(original)
-        candidate[dimension] = candidate_value
-        if parameters.get("candidate_setup") != candidate:
-            raise ValueError("Experiment candidate setup does not match its change.")
-        candidate_components = dict(components)
-        candidate_energy = dict(energy)
-        if dimension == "power_delivery":
-            candidate_energy[dimension] = candidate_value
-        else:
-            candidate_components[dimension] = candidate_value
+        components, energy, candidate_components, candidate_energy = (
+            _experiment_configuration_targets(connection, experiment)
+        )
         race_configuration = load_car_configuration(connection, row["configuration_id"])
         if row["configuration_id"] == experiment.baseline_configuration_id:
             expected_components, expected_energy = components, energy

@@ -1,8 +1,10 @@
 import json
+import sqlite3
 
 import pytest
 
 from formula_e_agent.experiments.runner import (
+    create_experiment_candidate,
     ExperimentProposal,
     SetupCombination,
     SetupOptions,
@@ -11,7 +13,9 @@ from formula_e_agent.experiments.runner import (
     select_single_variable_experiments,
 )
 from formula_e_agent.persistence.database import open_database
-from formula_e_agent.persistence.repository import CarConfiguration, load_experiment_summary, save_car_configuration
+from formula_e_agent.persistence.repository import (
+    CarConfiguration, load_car_configuration, load_experiment_summary, save_car_configuration,
+)
 
 
 ORIGINAL = SetupCombination("Balanced", "Balanced", "Balanced")
@@ -222,6 +226,88 @@ def planned_experiment(database):
     )
     database.commit()
     return database
+
+
+@pytest.mark.parametrize("dimension,choice", [
+    ("power_delivery", "Attack"),
+    ("aerodynamics", "Tow"),
+    ("tyres_and_chassis", "Agile"),
+])
+def test_creates_local_candidate_from_snapshot_without_modifying_baseline(database, dimension, choice):
+    combination = SetupCombination(
+        choice if dimension == "power_delivery" else "Balanced",
+        choice if dimension == "aerodynamics" else "Balanced",
+        choice if dimension == "tyres_and_chassis" else "Balanced",
+    )
+    record_experiment_proposal(
+        database, experiment_id="experiment", baseline_configuration_id="baseline",
+        created_at="2026-11-26T01:00:00+00:00", rationale="compare",
+        proposal=ExperimentProposal(combination, dimension, "Balanced", choice, None),
+    )
+    result = create_experiment_candidate(
+        database, "experiment", configuration_id="new-candidate",
+        created_at="2026-11-26T02:00:00+00:00",
+    )
+    assert result == load_car_configuration(database, "new-candidate")
+    assert result.source == "experiment"
+    assert result.energy_settings["power_delivery"] == combination.power_delivery
+    assert result.component_settings["aerodynamics"] == combination.aerodynamics
+    assert result.component_settings["tyres_and_chassis"] == combination.tyres_and_chassis
+    assert load_car_configuration(database, "baseline").energy_settings["power_delivery"] == "Balanced"
+    assert database.execute("SELECT COUNT(*) FROM races").fetchone()[0] == 0
+    assert load_experiment_summary(database, "experiment").status == "planned"
+    database.execute(
+        "INSERT INTO races (race_id, configuration_id, target_distance) VALUES ('race', 'new-candidate', 1480)"
+    )
+    link_recorded_race_to_experiment(database, "experiment", "race")
+    assert load_experiment_summary(database, "experiment").race_ids == ("race",)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        create_experiment_candidate(
+            database, "experiment", configuration_id="new-candidate",
+            created_at="2026-11-26T02:00:00+00:00",
+        )
+    assert load_car_configuration(database, "new-candidate") == result
+
+
+def test_candidate_creation_respects_transaction_and_rejects_stale_baseline(database):
+    proposal = select_single_variable_experiments(OPTIONS, ORIGINAL).proposed[0]
+    record_experiment_proposal(
+        database, experiment_id="experiment", baseline_configuration_id="baseline",
+        created_at="2026-11-26T01:00:00+00:00", proposal=proposal, rationale="compare",
+    )
+    database.execute("UPDATE car_configurations SET notes = 'pending' WHERE configuration_id = 'baseline'")
+    create_experiment_candidate(
+        database, "experiment", configuration_id="candidate",
+        created_at="2026-11-26T02:00:00+00:00",
+    )
+    database.rollback()
+    with pytest.raises(LookupError):
+        load_car_configuration(database, "candidate")
+    database.execute("UPDATE car_configurations SET energy_settings_json = '{}' WHERE configuration_id = 'baseline'")
+    with pytest.raises(ValueError, match="snapshot"):
+        create_experiment_candidate(
+            database, "experiment", configuration_id="stale",
+            created_at="2026-11-26T02:00:00+00:00",
+        )
+    with pytest.raises(LookupError):
+        load_car_configuration(database, "stale")
+
+
+def test_candidate_creation_rejects_closed_experiment_and_invalid_times(database):
+    proposal = select_single_variable_experiments(OPTIONS, ORIGINAL).proposed[0]
+    record_experiment_proposal(
+        database, experiment_id="experiment", baseline_configuration_id="baseline",
+        created_at="2026-11-26T01:00:00+00:00", proposal=proposal, rationale="compare",
+    )
+    for timestamp in ("2026-11-26T02:00:00", "2026-11-26T00:00:00+00:00"):
+        with pytest.raises(ValueError):
+            create_experiment_candidate(database, "experiment", configuration_id="candidate", created_at=timestamp)
+    database.execute("UPDATE experiments SET status = 'completed' WHERE experiment_id = 'experiment'")
+    with pytest.raises(ValueError, match="status"):
+        create_experiment_candidate(
+            database, "experiment", configuration_id="candidate", created_at="2026-11-26T02:00:00+00:00"
+        )
 
 
 def test_links_existing_baseline_and_candidate_races_without_claiming_comparison(planned_experiment):

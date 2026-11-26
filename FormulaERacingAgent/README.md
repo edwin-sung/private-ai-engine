@@ -58,6 +58,8 @@ the same race. Storage does not establish that a feature caused an effect or tha
 the offline `compare-layouts` command identifies unique kind/lane/distance matches and reports ambiguity using a caller-supplied
 tolerance. Missing observations do not mean a feature was absent, and matching route lengths do not prove
 comparable conditions. Layout prediction and driving integration remain unimplemented.
+The offline `road-feature-evidence` command reports saved observations, their optional recorded effects and
+race context. Missing effects remain unknown; recorded effects do not establish causation or a safe tactic.
 
 Local storage supports setup-evaluation records, individual fitted/candidate measurements and recommendation
 records. A recorded verified recommendation must reference a clean game-verified race using the same setup;
@@ -74,6 +76,11 @@ An offline selector proposes one-variable setup changes and accepts explicit rea
 caller identifies as poor. A proposal can be recorded as a planned experiment after checking its values against
 the stored baseline setup, with its rationale and optional policy reference. This does not verify the baseline
 was fitted, apply the candidate, start a race, or derive poor classifications from race evidence. The offline
+`plan-experiment` command records a proposal from caller-supplied free options and a candidate, requiring an
+explicit poor-status assertion and a reason for retesting a poor candidate. These assertions are not verified;
+see the feature quickstart for its JSON manifest. The offline
+`create-experiment-candidate` command records the proposed single-variable configuration locally after validating
+the stored baseline snapshot. It does not fit the configuration or start a race. The offline
 `link-experiment-race` command associates existing race records only when their stored configuration and policy
 match the experiment snapshot; older proposals without that snapshot cannot be linked this way. The
 `experiment-summary` command reports the stored experiment and linked race identifiers. These links do not prove
@@ -93,12 +100,24 @@ With `--save`, it stores the evaluation, selected race facts and rule version as
 `policy-history` lists snapshots and the policy's ancestry. Later edits to race records do not change saved evidence. This does not capture
 all race conditions or establish that snapshots are comparable. Policy metadata, training-run counts and parent
 references can also be stored and reloaded locally; learning is not implemented.
+The offline `compare-policy-snapshots` command compares two explicitly chosen saved evaluations, replaying their
+evidence and rejecting different configuration IDs, route targets or evaluation methods. It reports rate and
+best-distance differences, and a best-time difference only when both best distances are equal. Unknown values
+remain unknown. Samples may overlap or be biased; matching IDs and targets do not establish comparable conditions.
+Policy metadata in the report is current, not a snapshot of training-run counts at evaluation time.
+The offline `policy-progress` command replays the saved evaluations for one configuration across a policy's
+ancestry in evaluation-time order. Each sample includes its target, clean-run rate, ranking, average verified
+distance and average full-route finish time; missing results remain unknown. Samples may overlap, use different
+route targets or have incomparable conditions, so the timeline does not establish a performance trend.
 
 An offline-tested HUD reader recognizes the documented charge/power, velocity, run-time and paired route-distance
 formats, visible status indicators and pause/result/finish overlays. It does not infer a running state from HUD values. Live
 comparison, route-stop position and image-only fallback are not yet implemented or verified. A separate offline-tested
 reader parses the observed result panel's verification message and telemetry only while the panel is visible; missing
 or ambiguous values stay unknown. A verification message is not proof that the result belongs to a recorded race.
+It also recognizes the specifically observed "Battery empty in Calais" result and 0% explanation as
+charge-empty evidence, separately from verification and hit count. Other endings remain unknown, and the
+observation does not classify or update a saved race.
 Neither reader is connected to the CLI or driving loop.
 
 An isolated avoid-first planner has synthetic tests for lane, collision and jump forecasts. It cannot infer safe
@@ -113,16 +132,27 @@ complete: missing candidates do not mean the road is clear, and no driving decis
 hand-marked cones in six selected clips from the calibration run. In nine selected clips from that run, it
 matched four unobscured strips, missed one obscured strip, and produced no candidates in four no-strip/hint
 frames. In eight selected clips from that run, seven hand-marked striped barriers matched with no extra
-candidates. Results for those classes were the same for resized copies. For tyre stacks, 13 hand-marked
-examples in six selected calibration clips matched at their original size, with no extra candidates; all 13
-were missed after resizing to 748 by 350 pixels. These are calibration samples, not independent accuracy
-measurements, and broader accuracy remains unmeasured.
+candidates. Results for those classes were the same for resized copies. On six selected tyre calibration clips
+and five selected no-tyre clips from the same run, a two-threshold heuristic matched 13 of 13 marked stacks at
+original size and after resizing to 748 by 350 pixels, with no extra or ambiguous candidates in this
+sample. The earlier single-threshold heuristic missed all 13 of these resized examples. These are calibration
+samples, not independent accuracy measurements. On a further selected frame from the same run with five marked
+stacks, all five matched at original size and three after resizing, with no extra candidates. Broader accuracy remains
+unmeasured.
 Use the offline `inspect-frame` command described in the
 [developer quickstart](../specs/001-formula-e-racing-agent/quickstart.md) to inspect a local track crop without
 connecting to the game.
+The separate offline `inspect-player` command searches for a caller-supplied same-scale appearance template.
+On six selected clips from the same run, a template taken from one of them and a caller-selected correlation
+threshold of 0.8 produced four player-looking matches and missed two, with no extra candidates. This is not an
+independent measurement; resizing both the clips and template produced the same counts. The tool cannot
+establish player identity, lane or safety.
 The offline `evaluate-perception` command scores caller-supplied annotated moments and observations, including
 unknowns, lane misses and false positives. It does not run the detectors or verify sample provenance and does
 not establish SC-003 or measure SC-010; see the quickstart for the input format.
+The separate `measure-detector` command runs one experimental detector on annotated local track crops and
+reports unique interval matches, misses, false positives and ambiguous matches. It does not establish
+whole-moment accuracy, sample independence, capture freshness or the perception update rate.
 
 The live game was probed read-only on 26 Nov 2026: its rules, on-screen readings, frame-capture rates and
 leaderboard, plus one run driven by the owner. The [research notes](../specs/001-formula-e-racing-agent/research.md)

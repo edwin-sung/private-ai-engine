@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -13,10 +14,22 @@ _REFERENCE_WIDTH = 1199
 _REFERENCE_HEIGHT = 490
 
 
-def _track_hsv(
-    image: NDArray[np.uint8],
-    lane_edges: tuple[int, int, int, int],
-) -> tuple[NDArray[np.uint8], tuple[float, ...]]:
+@dataclass(frozen=True)
+class AppearanceMatch:
+    left_x: int
+    top_y: int
+    right_x: int
+    bottom_y: int
+    similarity: float
+
+
+@dataclass(frozen=True)
+class PlayerAppearanceMatches:
+    matches: tuple[AppearanceMatch, ...]
+    truncated: bool
+
+
+def _validate_bgr_image(image: NDArray[np.uint8], label: str) -> None:
     if (
         not isinstance(image, np.ndarray)
         or image.dtype != np.uint8
@@ -25,7 +38,14 @@ def _track_hsv(
         or image.shape[0] == 0
         or image.shape[1] == 0
     ):
-        raise ValueError("Track image must be a non-empty BGR uint8 image.")
+        raise ValueError(f"{label} must be a non-empty BGR uint8 image.")
+
+
+def _track_hsv(
+    image: NDArray[np.uint8],
+    lane_edges: tuple[int, int, int, int],
+) -> tuple[NDArray[np.uint8], tuple[float, ...]]:
+    _validate_bgr_image(image, "Track image")
     height = image.shape[0]
     if (
         len(lane_edges) != 4
@@ -39,6 +59,41 @@ def _track_hsv(
     return hsv, tuple(edge * _REFERENCE_HEIGHT / height for edge in lane_edges)
 
 
+def find_possible_player_appearances(
+    image: NDArray[np.uint8],
+    template: NDArray[np.uint8],
+    *,
+    threshold: float,
+) -> PlayerAppearanceMatches:
+    """Find offline template matches, without identifying a player or determining a lane."""
+    _validate_bgr_image(image, "Track image")
+    _validate_bgr_image(template, "Player template")
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not 0 < threshold <= 1
+        or (isinstance(threshold, float) and not math.isfinite(threshold))
+    ):
+        raise ValueError("Appearance threshold must be greater than zero and at most one.")
+    height, width = template.shape[:2]
+    if height > image.shape[0] or width > image.shape[1]:
+        raise ValueError("Player template must fit inside the track image.")
+    if not np.any(np.std(template, axis=(0, 1)) > 0):
+        raise ValueError("Player template must contain spatial variation.")
+    scores = cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED)
+    matches: list[AppearanceMatch] = []
+    while True:
+        _, score, _, (x, y) = cv2.minMaxLoc(scores)
+        if score < threshold:
+            return PlayerAppearanceMatches(tuple(matches), truncated=False)
+        if len(matches) == 10:
+            return PlayerAppearanceMatches(tuple(matches), truncated=True)
+        matches.append(AppearanceMatch(x, y, x + width, y + height, score))
+        x_radius, y_radius = width // 2, height // 2
+        scores[
+            max(0, y - y_radius):min(scores.shape[0], y + y_radius + 1),
+            max(0, x - x_radius):min(scores.shape[1], x + x_radius + 1),
+        ] = -1
 def _lane_for_bounds(y: int, height: int, edges: tuple[float, ...]) -> int | None:
     return next(
         (
@@ -48,6 +103,27 @@ def _lane_for_bounds(y: int, height: int, edges: tuple[float, ...]) -> int | Non
         ),
         None,
     )
+
+
+def _merge_tyre_candidates(
+    dark: list[TrackDetection], lighter: list[TrackDetection]
+) -> tuple[TrackDetection, ...]:
+    """Collapse only unique overlapping candidates across the two thresholds."""
+    overlaps = [
+        [
+            index for index, first in enumerate(dark)
+            if first.lane == second.lane
+            and max(0, min(first.right_x, second.right_x) - max(first.left_x, second.left_x))
+            >= 0.5 * (max(first.right_x, second.right_x) - min(first.left_x, second.left_x))
+        ]
+        for second in lighter
+    ]
+    counts = [sum(index in matches for matches in overlaps) for index in range(len(dark))]
+    unique_lighter = [
+        item for item, matches in zip(lighter, overlaps)
+        if len(matches) != 1 or counts[matches[0]] != 1
+    ]
+    return tuple(sorted((*dark, *unique_lighter), key=lambda item: (item.left_x, item.lane)))
 
 
 def find_possible_cones(
@@ -202,36 +278,39 @@ def find_possible_tyres(
     """Find possible tyre stacks, not a complete or safety-validated detection."""
     hsv, normalized_edges = _track_hsv(image, lane_edges)
     width = image.shape[1]
-    mask = cv2.inRange(hsv, (0, 0, 0), (180, 160, 65))
-    mask = cv2.morphologyEx(
-        mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    )
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    candidates: list[TrackDetection] = []
-    for contour in contours:
-        x, y, box_width, box_height = cv2.boundingRect(contour)
-        if (
-            not 19 <= box_width <= 30
-            or not 15 <= box_height <= 24
-            or not 110 <= cv2.contourArea(contour) <= 500
-        ):
-            continue
-        lane = _lane_for_bounds(y, box_height, normalized_edges)
-        if lane is None:
-            continue
-        highlights = cv2.inRange(
-            hsv[y:y + box_height, x:x + box_width], (0, 0, 90), (180, 180, 255)
+    def candidates_for(maximum_value: int) -> list[TrackDetection]:
+        mask = cv2.inRange(hsv, (0, 0, 0), (180, 160, maximum_value))
+        mask = cv2.morphologyEx(
+            mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
         )
-        silhouette = np.zeros((box_height, box_width), dtype=np.uint8)
-        cv2.drawContours(silhouette, [contour], -1, 255, cv2.FILLED, offset=(-x, -y))
-        if cv2.countNonZero(cv2.bitwise_and(highlights, silhouette)) < 6:
-            continue
-        candidates.append(
-            TrackDetection(
-                kind="possible_tyre_stack",
-                lane=lane,
-                left_x=math.floor(x * width / _REFERENCE_WIDTH),
-                right_x=math.ceil((x + box_width) * width / _REFERENCE_WIDTH),
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        candidates: list[TrackDetection] = []
+        for contour in contours:
+            x, y, box_width, box_height = cv2.boundingRect(contour)
+            if (
+                not 19 <= box_width <= 30
+                or not 15 <= box_height <= 25
+                or not 110 <= cv2.contourArea(contour) <= 500
+            ):
+                continue
+            lane = _lane_for_bounds(y, box_height, normalized_edges)
+            if lane is None:
+                continue
+            highlights = cv2.inRange(
+                hsv[y:y + box_height, x:x + box_width], (0, 0, 90), (180, 180, 255)
             )
-        )
-    return tuple(sorted(candidates, key=lambda item: (item.left_x, item.lane)))
+            silhouette = np.zeros((box_height, box_width), dtype=np.uint8)
+            cv2.drawContours(silhouette, [contour], -1, 255, cv2.FILLED, offset=(-x, -y))
+            if cv2.countNonZero(cv2.bitwise_and(highlights, silhouette)) < 6:
+                continue
+            candidates.append(
+                TrackDetection(
+                    kind="possible_tyre_stack",
+                    lane=lane,
+                    left_x=math.floor(x * width / _REFERENCE_WIDTH),
+                    right_x=math.ceil((x + box_width) * width / _REFERENCE_WIDTH),
+                )
+            )
+        return candidates
+
+    return _merge_tyre_candidates(candidates_for(65), candidates_for(75))

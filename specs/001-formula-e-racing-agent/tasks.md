@@ -130,11 +130,15 @@ established. No live adapter or CLI is connected, and persistence and real Garag
 skips caller-identified poor combinations unless a nonempty retest reason is supplied. Poor classifications are
 not yet derived from verified race evidence. A selected proposal and its rationale can be persisted as a planned
 experiment after checking its values against the stored baseline and validating an optional policy reference.
+The offline `plan-experiment` command accepts caller-supplied free options and an explicit poor-status assertion,
+requiring a retest reason when the candidate is classified as poor; it does not verify those assertions.
 An offline command links existing race records only when their stored configuration matches the snapshotted
 baseline or single-variable candidate and their policy references match; older proposals lacking the full
 configuration snapshot are rejected. This does not establish that the setup was fitted, apply a setup or run
 an experiment. The offline `experiment-summary` command reports existing race links; links alone do not prove
-a controlled comparison. Candidate configuration creation and poor classification from race evidence remain open.
+a controlled comparison. The offline `create-experiment-candidate` command records a candidate configuration
+after validating the snapshot, without fitting it or starting a race. Poor classification from race evidence
+remains open.
 The offline clean-result ranking can be restricted to linked races using an experiment filter; excluded races
 remain visible and an experiment link is not proof of comparable conditions.
 
@@ -174,7 +178,10 @@ text formats, visible status indicators, and pause/result/finish overlays. The o
 text format is also parsed offline; conflicting pairs remain unknown. The result reader parses the observed
 verification and telemetry formats from the visible result panel; duplicates, malformed values and conflicting
 verification remain unknown. It does not bind results to a race. Conflicting or unavailable readings remain
-unknown, and an unrecognized screen is never classified as running. Live HUD/result comparison, route position,
+unknown. The specific observed "Battery empty in Calais" heading and 0% explanation yield charge-empty
+evidence even with a hit or pending verification; other endings remain unknown. This was checked against
+the permitted recorded result text and does not classify or update a race. An unrecognized screen is never
+classified as running. Live HUD/result comparison, route position,
 image-only fallback and the remaining screen tests are not implemented or verified.
 
 **Partial T023/T028**: Offline tests cover associating caller-supplied detections by kind, lane and bounded
@@ -190,12 +197,19 @@ track clips from the same owner-driven run used for calibration, 17 hand-marked 
 candidates, both at original size and after resizing. On nine selected clips from that run, four unobscured
 strips matched, one obscured strip was missed, and four no-strip/hint frames produced no candidates, at both
 sizes. Seven hand-marked striped barriers in eight selected calibration clips matched with no extra candidates
-at both sizes. For tyre stacks, 13 hand-marked examples in six selected calibration clips matched at original
-size, with no extra candidates, but all 13 were missed when resized to 748 by 350 pixels. These are not
-independent accuracy measurements. In a follow-up check of six marked examples in three of those clips,
-resizing removed interior highlights from surviving dark contours and fragmented other contours. Loosening the
-detector without independent false-positive evidence would not establish safe recognition. Complete tyre-stack and barrier recognition, player, lanes,
-other objects, trails and hints remain unimplemented, and the detectors are not connected to driving. The `inspect-frame` CLI command runs the
+at both sizes. An earlier tyre heuristic missed all 13 hand-marked examples in six selected clips when resized
+to 748 by 350 pixels; resizing removed interior highlights from some surviving contours and fragmented others.
+A two-threshold heuristic matched 13 of 13 marked stacks at original size and after resizing, with no
+extra or ambiguous candidates in those clips or five selected no-tyre clips. These are not independent accuracy
+measurements, and they do not establish safe recognition. A further selected frame from the same run had five
+marked stacks: all five matched at original size and three after resizing, with no extra or ambiguous candidates.
+The offline `inspect-player` command searches a caller-supplied same-scale template and reports bounded,
+suppressed appearance candidates without claiming player identity or lane. A template from one of six selected
+clips and a caller-selected correlation threshold of 0.8 produced four player-looking matches, two misses and no
+extra candidates at both original size and after resizing the clips and template; the sample comes from the same
+run and is not independent. Complete tyre-stack and barrier
+recognition, player identification and lane tracking, other objects, trails and hints remain unimplemented, and
+the detectors are not connected to driving. The `inspect-frame` CLI command runs the
 experimental detectors on an owner-selected local track crop without opening the game or database; it reports
 the unknown capture age, unimplemented observations and an explicit safety warning.
 
@@ -205,6 +219,13 @@ positives are reported separately for known components. A 95% sample score is no
 does not run perception or verify annotation provenance, independence or representative sampling. Player-lane
 recognition and independent annotated measurements are still missing. SC-010 perception throughput during a
 run and per-action freshness remain unmeasured.
+The offline `measure-detector` command additionally runs one selected experimental detector on annotated track
+crops, reporting unique same-lane horizontal-overlap matches, misses, extra candidates and ambiguous matches.
+On three selected clips from the original calibration run, using a caller-selected horizontal overlap threshold
+of 0.3, the earlier tyre detector matched three marked stacks with no extra candidates or ambiguous matches;
+resizing those clips to 748 by 350 pixels produced three misses. The subsequent two-threshold calibration
+results are described above. These non-independent samples are not perception accuracy measurements and do not
+validate the matching threshold. Neither command establishes SC-003 or SC-010.
 
 **Checkpoint**: Perception is validated offline; unmeasured accuracy or throughput is reported as unverified, not
 inferred from screencast frame rate.
@@ -299,6 +320,13 @@ invalid or unverified runs, contributes to the denominator. A missing or unparse
 unknown. With `--save`, the evaluator records a point-in-time snapshot of selected race facts, evaluation and
 rule version; `policy-history` lists saved snapshots and the selected policy's ancestry. The evaluator does not select attempts or demonstrate
 learning, and does not establish that the chosen attempts are representative or satisfy SC-005.
+The offline `compare-policy-snapshots` command replays and compares two selected saved evaluations, rejecting
+inconsistent evidence, different configurations or route targets, and unsupported methods. It reports explicit
+unknowns and exposes a time delta only for equal best distances. Matching records do not establish comparable
+conditions; displayed policy metadata is current, not captured at evaluation time.
+The offline `policy-progress` command replays configuration-filtered snapshots across policy ancestry in
+evaluation-time order, including sample-specific clean-run rate, best results and clean verified averages.
+It exposes unknowns and individual targets, but does not establish comparable conditions, a trend or learning.
 
 **Partial T043**: Policy metadata, training-run count and parent references can be saved and loaded locally.
 Parents must already exist and have an earlier timezone-aware creation timestamp. Evaluation snapshots preserve
@@ -324,7 +352,9 @@ distance-first ranking while excluding hit, incomplete and unverified results fr
 - [ ] T055 [US6] When authorised comparable run evidence exists, evaluate SC-006's 10% distance or full-route time improvement against the baseline in `FormulaERacingAgent/README.md`; otherwise report the target as unverified.
 
 **Partial T054**: The offline `rank-races` command reports recorded clean verified results and exclusions, with a
-separate fastest full-route finish. It does not report tactic evidence, leaderboard snapshots or policy trends.
+separate fastest full-route finish. The offline `road-feature-evidence` command reports saved observations and
+optional effects with race context, without claiming causation or benefit. It does not establish tactic evidence
+or report leaderboard snapshots or complete policy trends.
 Comparisons reject mixed target distances; matching targets alone do not prove comparable race conditions.
 
 **Partial T051**: Road-feature observations and optional measured effects can be saved and read locally, with

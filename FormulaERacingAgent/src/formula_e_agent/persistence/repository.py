@@ -408,24 +408,43 @@ def insert_policy_evaluation_snapshot(
     )
 
 
+def _policy_evaluation_snapshot(row: sqlite3.Row) -> PolicyEvaluationSnapshot:
+    evaluation = json.loads(row["evaluation_json"])
+    evidence = json.loads(row["attempt_evidence_json"])
+    if not isinstance(evaluation, dict) or not isinstance(evidence, list) or any(
+        not isinstance(item, dict) for item in evidence
+    ):
+        raise ValueError("Policy snapshot evaluation or evidence has an invalid shape.")
+    return PolicyEvaluationSnapshot(
+        snapshot_id=row["snapshot_id"], policy_version_id=row["policy_version_id"],
+        configuration_id=row["configuration_id"], created_at=row["created_at"],
+        method_version=row["method_version"], evaluation=evaluation,
+        attempt_evidence=tuple(evidence),
+    )
+
+
+def load_policy_evaluation_snapshot(
+    connection: sqlite3.Connection, snapshot_id: str
+) -> PolicyEvaluationSnapshot:
+    row = connection.execute(
+        "SELECT * FROM policy_evaluation_snapshots WHERE snapshot_id = ?", (snapshot_id,)
+    ).fetchone()
+    if row is None:
+        raise LookupError(f"Policy evaluation snapshot not found: {snapshot_id}")
+    return _policy_evaluation_snapshot(row)
+
+
 def load_policy_evaluation_snapshots(
-    connection: sqlite3.Connection, policy_version_id: str
+    connection: sqlite3.Connection, policy_version_id: str, *, configuration_id: str | None = None
 ) -> tuple[PolicyEvaluationSnapshot, ...]:
     load_policy_version(connection, policy_version_id)
     rows = connection.execute(
         """SELECT * FROM policy_evaluation_snapshots WHERE policy_version_id = ?
+           AND (? IS NULL OR configuration_id = ?)
            ORDER BY created_at, snapshot_id""",
-        (policy_version_id,),
+        (policy_version_id, configuration_id, configuration_id),
     ).fetchall()
-    return tuple(
-        PolicyEvaluationSnapshot(
-            snapshot_id=row["snapshot_id"], policy_version_id=row["policy_version_id"],
-            configuration_id=row["configuration_id"], created_at=row["created_at"],
-            method_version=row["method_version"], evaluation=json.loads(row["evaluation_json"]),
-            attempt_evidence=tuple(json.loads(row["attempt_evidence_json"])),
-        )
-        for row in rows
-    )
+    return tuple(_policy_evaluation_snapshot(row) for row in rows)
 
 
 def _encode(value: object) -> str:
@@ -563,7 +582,7 @@ def load_game_catalogue(
     )
 
 
-def save_car_configuration(
+def insert_car_configuration(
     connection: sqlite3.Connection,
     configuration: CarConfiguration,
 ) -> None:
@@ -583,6 +602,13 @@ def save_car_configuration(
             configuration.notes,
         ),
     )
+
+
+def save_car_configuration(
+    connection: sqlite3.Connection,
+    configuration: CarConfiguration,
+) -> None:
+    insert_car_configuration(connection, configuration)
     connection.commit()
 
 

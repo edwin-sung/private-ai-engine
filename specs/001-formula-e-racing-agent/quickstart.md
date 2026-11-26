@@ -50,6 +50,9 @@ status and pause/result/finish indicators. Missing or conflicting values remain 
 running state. The offline-tested result reader parses observed verification and telemetry text only from the visible
 result panel; an observed verification message is not proof of association with a recorded race. Image-only fallback,
 route-stop position and live HUD/result comparison remain outstanding. Neither reader is exposed by the CLI.
+The result parser also recognizes the specifically observed "Battery empty in Calais" heading with the 0%
+explanation as charge-empty evidence, separately from verification and hits. Other endings remain unknown;
+the observation does not classify or update a saved race.
 
 Setup evaluation, individual measurement and recommendation records can be persisted locally. A verified
 recommendation requires a clean game-verified race for the same configuration, but this alone does not establish
@@ -59,13 +62,40 @@ restoration verification are not yet implemented.
 The offline experiment selector can record a single-variable proposal and its rationale as a planned experiment,
 checking the stored baseline choices and optional policy reference. This does not verify that the baseline was
 fitted, apply the candidate, start a race, or derive poor-setup classifications from race evidence.
-To view an existing experiment and its linked race identifiers without connecting to the game:
+To create a local proposal, prepare a JSON manifest using the actual saved baseline ID and caller-observed free
+option labels, for example:
+
+```json
+{
+  "baseline_configuration_id": "BASELINE_ID",
+  "options": {
+    "power_delivery": ["Balanced", "Attack"],
+    "aerodynamics": ["Balanced"],
+    "tyres_and_chassis": ["Balanced"]
+  },
+  "candidate": {
+    "power_delivery": "Attack",
+    "aerodynamics": "Balanced",
+    "tyres_and_chassis": "Balanced"
+  },
+  "candidate_previously_poor": false,
+  "rationale": "Compare the power-delivery choice"
+}
+```
+
+`candidate_previously_poor` is a required caller assertion, not an automatic assessment. If true, include a
+nonempty `retest_reason`; if false, omit it. An optional `policy_version_id` must already exist locally. The
+option labels and classification are not verified against the game or race evidence. Then run:
 
 ```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent plan-experiment proposal.json
 .\.venv\Scripts\python.exe -m formula_e_agent experiment-summary EXPERIMENT_ID
+.\.venv\Scripts\python.exe -m formula_e_agent create-experiment-candidate EXPERIMENT_ID
 .\.venv\Scripts\python.exe -m formula_e_agent link-experiment-race EXPERIMENT_ID RACE_ID
 ```
 
+The candidate command records a local proposal only; it validates the baseline snapshot but does not fit the
+configuration, verify that the baseline was fitted, or start a race.
 The link command changes only the local database. It requires the race's stored configuration to match the
 snapshotted baseline or its single-variable candidate, and its policy reference to match the experiment.
 It refuses to reassign a race or use a proposal lacking the complete baseline snapshot. Recorded links and
@@ -118,12 +148,23 @@ To compare saved road-feature records from two races, choose an appropriate dist
 The tolerance is an example, not a calibrated threshold. A match does not establish repeatability; a missing
 record does not prove a feature was absent. The report is not suitable for driving.
 
+To inspect a race's recorded road-feature observations and optional effects:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent road-feature-evidence RACE_ID
+```
+
+The report includes race context and saved evidence references. An empty list or missing effect does not establish
+absence or zero, and recorded effects do not establish causation, benefit or a safe driving tactic.
+
 To evaluate a fixed, owner-selected set of stored attempts:
 
 ```powershell
 .\.venv\Scripts\python.exe -m formula_e_agent evaluate-policy POLICY_ID CONFIGURATION_ID RACE_ID_1 RACE_ID_2
 .\.venv\Scripts\python.exe -m formula_e_agent evaluate-policy POLICY_ID CONFIGURATION_ID RACE_ID_1 RACE_ID_2 --save
 .\.venv\Scripts\python.exe -m formula_e_agent policy-history POLICY_ID
+.\.venv\Scripts\python.exe -m formula_e_agent policy-progress POLICY_ID CONFIGURATION_ID
+.\.venv\Scripts\python.exe -m formula_e_agent compare-policy-snapshots BASELINE_SNAPSHOT_ID CANDIDATE_SNAPSHOT_ID
 ```
 
 Each selected ID must belong to that policy and configuration. The report includes the fixed IDs and counts all
@@ -136,14 +177,44 @@ exit code 2. `policy-history` lists the policy ancestry and stored snapshots for
 do not establish comparable conditions or learning. Snapshot creation fails explicitly if evidence contains
 non-finite numbers.
 
+The comparison command re-evaluates the saved attempt evidence and rejects inconsistent snapshots, different
+configuration IDs, different known route targets and unsupported or different evaluation methods. Its deltas
+are candidate minus baseline: rate in fractions, distance in the recorded game units, and time in seconds.
+The best-time delta is available only when both best distances match. Empty samples or unknown results remain
+unknown. Matching IDs and targets do not prove that the setup or conditions were comparable; the chosen samples
+may overlap or be biased. Policy metadata and training-run counts in the report are current, not historical
+snapshot values.
+
+`policy-progress` replays saved snapshots for the selected configuration across the specified policy's ancestry,
+in evaluation-time order. It includes the target distance and sample-specific clean-run rate, ranking, mean
+verified distance and mean time for clean full-route finishes. Missing results stay unknown. It fails on malformed
+or unsupported snapshots rather than silently dropping them. The samples can overlap or have different targets
+and conditions; a chronological listing does not establish a trend or learning. Policy metadata is current.
+
 The motion-association helper currently operates only on caller-supplied detections and capture timestamps. It
 reports ambiguous matches as unknown and rejects stale or geometrically inconsistent frames. A horizontal
 front-alignment estimate is not a collision prediction, and timestamps supplied by the observation-only
 screencast have not been verified for control. Experimental heuristics find possible cones, tyre stacks, striped barriers and
 visible surge-strip segments when supplied calibrated lane boundaries, but cannot establish that an empty lane is safe.
-An obscured strip was missed in the small recorded sample. All 13 hand-marked tyres in six calibration clips
-were missed when those clips were resized to 748 by 350 pixels. Other object recognition and driving integration
-remain outstanding.
+An obscured strip was missed in the small recorded sample. A two-threshold tyre heuristic matched 13 of 13
+hand-marked stacks in six calibration clips at original size and after resizing to 748 by 350 pixels,
+with no extra or ambiguous candidates in those clips or five selected no-tyre clips. The earlier heuristic
+missed all 13 resized stacks. This is not an independent accuracy measurement; other recognition and driving
+integration remain outstanding. A further selected frame from the same run contained five marked stacks;
+all five matched at original size and three after resizing, with no extra candidates.
+
+To inspect possible player-like appearances in an offline track crop:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent inspect-player C:\path\to\track.png C:\path\to\player-template.png --threshold 0.8
+```
+
+Provide a non-uniform, same-scale image crop as the template. The command reports normalized-correlation
+scores and image-pixel bounding boxes, suppressing nearby matches within half a template width and height and
+returning at most ten candidates; `truncated` reports if more were found after suppression. The example
+threshold is not calibrated. Rescaling, overlays, jumping and different appearances can cause misses, and
+other objects can match. The result cannot establish player identity, lane, frame age or safety; do not use it
+for driving. Do not put private frames or templates in the repository.
 
 To score a previously prepared offline sample without opening the game:
 
@@ -172,6 +243,41 @@ false positives. IDs for incorrect and unknown moments are included. Invalid or 
 The sample's 95% threshold result is arithmetic only: the command does not run perception, verify annotations,
 sampling independence or representativeness, establish SC-003, or measure SC-010 update rate or action freshness.
 Do not use the report for driving or put private recordings, credentials or session data in the repository.
+
+To run one experimental detector against annotated local track crops:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent measure-detector C:\path\to\detector-sample.json --overlap 0.3
+```
+
+The UTF-8 sample identifies one detector and includes every visible instance of that kind in each selected
+frame. Image paths are absolute or relative to the JSON file; coordinates and lane edges are in pixels of the
+referenced image. For example:
+
+```json
+{
+  "kind": "possible_cone",
+  "frames": [
+    {
+      "id": "frame-001",
+      "image": "frame-001.png",
+      "lane_edges": [257, 320, 386, 455],
+      "annotations": [{"lane": 1, "left_x": 200, "right_x": 221}]
+    }
+  ]
+}
+```
+
+Supported kinds are `possible_cone`, `possible_barrier`, `possible_tyre_stack` and
+`possible_surge_strip_segment`. Annotate the visible strip segment rather than an inferred full strip.
+An empty `annotations` array asserts that the selected kind is absent in that frame. Use unique frame IDs and
+calibrate lane edges for each image. The report includes annotations, candidates and zero-based indices for
+unique matches, missed annotations, false-positive detections and ambiguous annotations/detections. A match
+requires the same lane and horizontal interval intersection-over-union of at least `--overlap`, which must be
+greater than 0 and at most 1. A many-to-one or one-to-many overlap is ambiguous, not a match, miss or false
+positive. The example threshold is not calibrated; select it before evaluation and document its justification.
+The report covers only the selected class, assumes the annotations are exhaustive, does not verify provenance or
+independence and is not whole-moment SC-003 accuracy, SC-010 throughput, or evidence that a lane is safe.
 
 The offline avoid-first planner requires explicit lane-clearance, safe-entry, collision and jump evidence, as well
 as measured maneuver times. These inputs are not provided by the experimental detectors; do not connect its

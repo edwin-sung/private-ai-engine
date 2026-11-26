@@ -3,6 +3,7 @@ import sqlite3
 import pytest
 
 from formula_e_agent.experiments.runner import (
+    compare_policy_snapshots,
     evaluate_policy_attempts,
     record_policy_evaluation,
 )
@@ -12,6 +13,7 @@ from formula_e_agent.persistence.repository import (
     load_policy_evaluation_snapshots,
     save_car_configuration,
 )
+from formula_e_agent.reporting.summaries import load_policy_progress
 
 
 @pytest.fixture
@@ -190,3 +192,248 @@ def test_snapshot_duplicate_or_nonfinite_evidence_fails_without_partial_record(d
     assert [item.snapshot_id for item in load_policy_evaluation_snapshots(
         database, "policy-1"
     )] == ["saved"]
+
+
+def test_compare_snapshots_uses_saved_evidence_and_preserves_selection(database):
+    insert_attempt(database, "baseline-clean")
+    insert_attempt(database, "baseline-hit", reason="ended_after_hit", hits=1)
+    insert_attempt(database, "candidate-clean", policy="policy-2")
+    database.execute(
+        "UPDATE races SET distance_completed = 1100, duration_seconds = 110 WHERE race_id = 'candidate-clean'"
+    )
+    database.commit()
+    for policy, attempts, snapshot in (
+        ("policy-1", ("baseline-clean", "baseline-hit"), "baseline"),
+        ("policy-2", ("candidate-clean",), "candidate"),
+    ):
+        record_policy_evaluation(
+            database, policy, "config", attempts, snapshot_id=snapshot,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    database.execute("UPDATE races SET hits_taken = 1 WHERE race_id = 'candidate-clean'")
+    database.commit()
+    comparison = compare_policy_snapshots(database, "baseline", "candidate")
+    assert comparison.baseline.clean_run_rate == 0.5
+    assert comparison.candidate.clean_run_rate == 1.0
+    assert comparison.clean_run_rate_delta == 0.5
+    assert comparison.best_distance_delta == 100
+    assert comparison.best_time_delta is None
+    database.execute("UPDATE policy_versions SET notes = 'pending' WHERE policy_version_id = 'policy-1'")
+    assert compare_policy_snapshots(database, "baseline", "candidate").baseline_policy.notes == "pending"
+    database.rollback()
+    assert database.execute(
+        "SELECT notes FROM policy_versions WHERE policy_version_id = 'policy-1'"
+    ).fetchone()["notes"] is None
+
+
+def test_compare_snapshots_reports_unknown_and_rejects_mixed_targets(database):
+    insert_attempt(database, "known")
+    insert_attempt(database, "unknown", policy="policy-2", started=False)
+    for policy, attempts, snapshot in (
+        ("policy-1", ("known",), "baseline"),
+        ("policy-2", ("unknown",), "candidate"),
+    ):
+        record_policy_evaluation(
+            database, policy, "config", attempts, snapshot_id=snapshot,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    comparison = compare_policy_snapshots(database, "baseline", "candidate")
+    assert comparison.clean_run_rate_delta is None
+    assert comparison.best_distance_delta is None
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET attempt_evidence_json = "
+        "replace(attempt_evidence_json, '1480.0', '1500.0') WHERE snapshot_id = 'candidate'"
+    )
+    database.commit()
+    with pytest.raises(ValueError, match="target"):
+        compare_policy_snapshots(database, "baseline", "candidate")
+
+
+def test_compare_snapshots_rejects_invalid_or_incompatible_saved_evidence(database):
+    insert_attempt(database, "known")
+    record_policy_evaluation(
+        database, "policy-1", "config", ("known",), snapshot_id="baseline",
+        created_at="2026-11-26T01:00:00+00:00",
+    )
+    with pytest.raises(LookupError):
+        compare_policy_snapshots(database, "baseline", "missing")
+    with pytest.raises(ValueError, match="distinct"):
+        compare_policy_snapshots(database, "baseline", "baseline")
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET evaluation_json = "
+        "replace(evaluation_json, '\"clean_runs\":1', '\"clean_runs\":0') WHERE snapshot_id = 'baseline'"
+    )
+    database.commit()
+    insert_attempt(database, "other", policy="policy-2")
+    record_policy_evaluation(
+        database, "policy-2", "config", ("other",), snapshot_id="other",
+        created_at="2026-11-26T01:00:00+00:00",
+    )
+    with pytest.raises(ValueError, match="evidence"):
+        compare_policy_snapshots(database, "baseline", "other")
+
+
+def test_compare_snapshots_time_tiebreak_empty_and_incompatible_configuration(database):
+    insert_attempt(database, "first")
+    insert_attempt(database, "second", policy="policy-2")
+    database.execute("UPDATE races SET duration_seconds = 90 WHERE race_id = 'second'")
+    database.commit()
+    for policy, attempts, snapshot in (
+        ("policy-1", ("first",), "first"),
+        ("policy-2", ("second",), "second"),
+        ("policy-2", (), "empty"),
+    ):
+        record_policy_evaluation(
+            database, policy, "config", attempts, snapshot_id=snapshot,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    assert compare_policy_snapshots(database, "first", "second").best_time_delta == -10
+    empty = compare_policy_snapshots(database, "first", "empty")
+    assert empty.target_distance is None
+    assert empty.clean_run_rate_delta is None
+    assert empty.best_distance_delta is None
+    save_car_configuration(database, CarConfiguration(
+        "other-config", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+    ))
+    record_policy_evaluation(
+        database, "policy-2", "other-config", (), snapshot_id="other-config-snapshot",
+        created_at="2026-11-26T01:00:00+00:00",
+    )
+    with pytest.raises(ValueError, match="configurations"):
+        compare_policy_snapshots(database, "first", "other-config-snapshot")
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET method_version = 'unknown' WHERE snapshot_id = 'second'"
+    )
+    database.commit()
+    with pytest.raises(ValueError, match="methods"):
+        compare_policy_snapshots(database, "first", "second")
+
+
+@pytest.mark.parametrize("evidence", [
+    "null",
+    '{"race_id":"not-a-list"}',
+    '[{"race_id":"missing-fields"}]',
+])
+def test_compare_snapshots_rejects_malformed_evidence(database, evidence):
+    insert_attempt(database, "first")
+    insert_attempt(database, "second", policy="policy-2")
+    for policy, attempt in (("policy-1", "first"), ("policy-2", "second")):
+        record_policy_evaluation(
+            database, policy, "config", (attempt,), snapshot_id=attempt,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET attempt_evidence_json = ? WHERE snapshot_id = 'second'",
+        (evidence,),
+    )
+    database.commit()
+    with pytest.raises(ValueError, match="evidence"):
+        compare_policy_snapshots(database, "first", "second")
+
+
+def test_policy_progress_replays_ordered_ancestry_and_clean_averages(database):
+    database.execute(
+        "UPDATE policy_versions SET parent_version_id = 'policy-1', "
+        "created_at = '2026-11-26T00:01:00+00:00', training_runs = 12 "
+        "WHERE policy_version_id = 'policy-2'"
+    )
+    database.commit()
+    insert_attempt(database, "partial")
+    insert_attempt(database, "finish")
+    insert_attempt(database, "hit", reason="ended_after_hit", hits=1)
+    insert_attempt(database, "unknown", policy="policy-2", started=False)
+    database.execute(
+        "UPDATE races SET distance_completed = 1480, duration_seconds = 120, "
+        "end_reason = 'reached_cambridge' WHERE race_id = 'finish'"
+    )
+    database.commit()
+    record_policy_evaluation(
+        database, "policy-2", "config", ("unknown",), snapshot_id="later",
+        created_at="2026-11-26T02:00:00+00:00",
+    )
+    record_policy_evaluation(
+        database, "policy-1", "config", ("partial", "finish", "hit"), snapshot_id="earlier",
+        created_at="2026-11-26T01:00:00+00:00",
+    )
+    database.execute("UPDATE races SET hits_taken = 1 WHERE race_id = 'partial'")
+    database.commit()
+    progress = load_policy_progress(database, "policy-2", "config")
+    assert [version.policy_version_id for version in progress.ancestry] == ["policy-1", "policy-2"]
+    assert progress.ancestry[-1].training_runs == 12
+    assert [item.snapshot_id for item in progress.snapshots] == ["earlier", "later"]
+    first, second = progress.snapshots
+    assert first.evaluation.clean_run_rate == pytest.approx(2 / 3)
+    assert first.average_verified_distance == 1240
+    assert first.average_finish_seconds == 120
+    assert first.evaluation.ranking.ranked[0].race_id == "finish"
+    assert second.evaluation.clean_run_rate is None
+    assert second.average_verified_distance is None
+    assert second.average_finish_seconds is None
+    database.execute("UPDATE policy_versions SET notes = 'pending' WHERE policy_version_id = 'policy-1'")
+    assert load_policy_progress(database, "policy-2", "config").ancestry[0].notes == "pending"
+    database.rollback()
+    assert database.execute(
+        "SELECT notes FROM policy_versions WHERE policy_version_id = 'policy-1'"
+    ).fetchone()["notes"] is None
+
+
+def test_policy_progress_empty_mixed_targets_and_invalid_evidence(database):
+    assert load_policy_progress(database, "policy-1", "config").snapshots == ()
+    with pytest.raises(LookupError):
+        load_policy_progress(database, "missing", "config")
+    with pytest.raises(LookupError):
+        load_policy_progress(database, "policy-1", "missing")
+    insert_attempt(database, "first")
+    insert_attempt(database, "second")
+    database.execute("UPDATE races SET target_distance = 1500 WHERE race_id = 'second'")
+    database.commit()
+    for race in ("first", "second"):
+        record_policy_evaluation(
+            database, "policy-1", "config", (race,), snapshot_id=race,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    progress = load_policy_progress(database, "policy-1", "config")
+    assert [item.target_distance for item in progress.snapshots] == [1480, 1500]
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET evaluation_json = '{}' WHERE snapshot_id = 'second'"
+    )
+    with pytest.raises(ValueError, match="evidence"):
+        load_policy_progress(database, "policy-1", "config")
+    database.rollback()
+    assert len(load_policy_progress(database, "policy-1", "config").snapshots) == 2
+
+
+def test_policy_progress_filters_configurations_and_orders_instants(database):
+    insert_attempt(database, "first")
+    insert_attempt(database, "second")
+    for race in ("first", "second"):
+        record_policy_evaluation(
+            database, "policy-1", "config", (race,), snapshot_id=race,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    save_car_configuration(database, CarConfiguration(
+        "other-config", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+    ))
+    record_policy_evaluation(
+        database, "policy-1", "other-config", (), snapshot_id="unrelated",
+        created_at="2026-11-26T00:00:00+00:00",
+    )
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET created_at = '2026-11-26T00:30:00+00:00' "
+        "WHERE snapshot_id = 'second'"
+    )
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET method_version = 'unknown' WHERE snapshot_id = 'unrelated'"
+    )
+    database.commit()
+    progress = load_policy_progress(database, "policy-1", "config")
+    assert [item.snapshot_id for item in progress.snapshots] == ["second", "first"]
+    with pytest.raises(ValueError, match="method"):
+        load_policy_progress(database, "policy-1", "other-config")
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET created_at = '2026-11-26T00:30:00' "
+        "WHERE snapshot_id = 'second'"
+    )
+    with pytest.raises(ValueError, match="timezone"):
+        load_policy_progress(database, "policy-1", "config")
+    database.rollback()

@@ -11,10 +11,12 @@ from formula_e_agent.experiments.runner import ExperimentProposal, SetupCombinat
 from formula_e_agent.persistence.database import open_database
 from formula_e_agent.persistence.repository import (
     CarConfiguration,
+    RoadFeatureObservation,
     SetupEvaluation,
     SetupMeasurement,
     load_game_catalogue,
     save_car_configuration,
+    save_road_feature_observation,
     save_setup_evaluation,
     save_setup_measurement,
 )
@@ -85,6 +87,202 @@ def test_evaluate_perception_rejects_malformed_samples(capsys, tmp_path, data):
     source.write_text(data, encoding="utf-8")
     assert cli.main(["evaluate-perception", str(source)]) == 2
     assert "cannot evaluate perception" in capsys.readouterr().err
+
+
+def test_measure_detector_runs_on_annotated_image_without_game(monkeypatch, capsys, tmp_path):
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    cv2.fillConvexPoly(image, np.array([[210, 266], [200, 286], [220, 286]], np.int32), (0, 130, 255))
+    cv2.line(image, (205, 278), (215, 278), (255, 255, 255), 2)
+    success, encoded = cv2.imencode(".png", image)
+    assert success
+    (tmp_path / "frame.png").write_bytes(encoded.tobytes())
+    success, blank = cv2.imencode(".png", np.full((490, 1199, 3), 70, dtype=np.uint8))
+    assert success
+    (tmp_path / "blank.png").write_bytes(blank.tobytes())
+    source = tmp_path / "annotations.json"
+    source.write_text(json.dumps({
+        "kind": "possible_cone",
+        "frames": [
+            {"id": "frame-1", "image": "frame.png", "lane_edges": [257, 320, 386, 455],
+             "annotations": [{"lane": 1, "left_x": 200, "right_x": 221}]},
+            {"id": "extra", "image": "frame.png", "lane_edges": [257, 320, 386, 455],
+             "annotations": []},
+            {"id": "missed", "image": "blank.png", "lane_edges": [257, 320, 386, 455],
+             "annotations": [{"lane": 1, "left_x": 200, "right_x": 221}]},
+        ],
+    }), encoding="utf-8")
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+
+    assert cli.main(["measure-detector", str(source), "--overlap", "0.5"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["totals"]["matches"] == 1
+    assert result["totals"]["misses"] == 1
+    assert result["totals"]["false_positives"] == 1
+    assert result["frames"][0]["id"] == "frame-1"
+    assert result["frames"][1]["comparison"]["false_positive_detections"] == [0]
+    assert result["frames"][2]["comparison"]["missed_annotations"] == [0]
+    assert "SC-003" in result["warning"]
+
+
+def test_measure_detector_rejects_missing_image_without_partial_results(capsys, tmp_path):
+    source = tmp_path / "annotations.json"
+    source.write_text(json.dumps({
+        "kind": "possible_cone",
+        "frames": [
+            {"id": "frame-1", "image": "missing.png", "lane_edges": [257, 320, 386, 455], "annotations": []},
+        ],
+    }), encoding="utf-8")
+    assert cli.main(["measure-detector", str(source), "--overlap", "0.5"]) == 2
+    output = capsys.readouterr()
+    assert "cannot measure detector" in output.err
+    assert output.out == ""
+
+
+@pytest.mark.parametrize("data", [
+    {"kind": "possible_cone", "frames": []},
+    {"kind": "not-a-detector", "frames": [{}]},
+    {"kind": "possible_cone", "frames": [
+        {"id": "", "image": "frame.png", "lane_edges": [257, 320, 386, 455], "annotations": []},
+    ]},
+])
+def test_measure_detector_rejects_invalid_manifests(capsys, tmp_path, data):
+    source = tmp_path / "annotations.json"
+    source.write_text(json.dumps(data), encoding="utf-8")
+    assert cli.main(["measure-detector", str(source), "--overlap", "0.5"]) == 2
+    assert "cannot measure detector" in capsys.readouterr().err
+
+
+def test_inspect_player_reports_offline_appearance_candidates(monkeypatch, capsys, tmp_path):
+    template = np.full((18, 30, 3), 30, dtype=np.uint8)
+    cv2.rectangle(template, (4, 8), (25, 13), (220, 80, 40), -1)
+    cv2.rectangle(template, (12, 4), (17, 7), (240, 240, 240), -1)
+    image = np.full((100, 200, 3), 50, dtype=np.uint8)
+    image[12:30, 20:50] = template
+    for path, pixels in ((tmp_path / "frame.png", image), (tmp_path / "template.png", template)):
+        success, encoded = cv2.imencode(".png", pixels)
+        assert success
+        path.write_bytes(encoded.tobytes())
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+
+    assert cli.main([
+        "inspect-player", str(tmp_path / "frame.png"), str(tmp_path / "template.png"),
+        "--threshold", "0.99",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["appearance"]["matches"][0]["left_x"] == 20
+    assert result["appearance"]["matches"][0]["top_y"] == 12
+    assert result["appearance"]["truncated"] is False
+    assert "cannot" in result["warning"]
+
+
+def test_inspect_player_rejects_missing_image(capsys, tmp_path):
+    assert cli.main([
+        "inspect-player", str(tmp_path / "missing.png"), str(tmp_path / "template.png"),
+        "--threshold", "0.9",
+    ]) == 2
+    captured = capsys.readouterr()
+    assert "cannot inspect player appearance" in captured.err
+    assert captured.out == ""
+
+
+def test_create_experiment_candidate_is_offline_and_reports_candidate(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "candidates.sqlite3"
+    connection = open_database(database_path)
+    try:
+        save_car_configuration(connection, CarConfiguration(
+            "base", "2000-01-01T00:00:00+00:00",
+            {"aerodynamics": "Balanced", "tyres_and_chassis": "Balanced", "development_levels": {"Pace": 1}},
+            {"power_delivery": "Balanced"}, "baseline",
+        ))
+        record_experiment_proposal(
+            connection, experiment_id="plan", baseline_configuration_id="base",
+            created_at="2000-01-02T00:00:00+00:00", rationale="compare",
+            proposal=ExperimentProposal(
+                SetupCombination("Attack", "Balanced", "Balanced"),
+                "power_delivery", "Balanced", "Attack", None,
+            ),
+        )
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+
+    assert cli.main(["create-experiment-candidate", "plan"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["candidate"]["energy_settings"]["power_delivery"] == "Attack"
+    assert result["candidate"]["component_settings"]["development_levels"] == {"Pace": 1}
+    assert "not" in result["warning"]
+    connection = open_database(database_path)
+    try:
+        assert connection.execute(
+            "SELECT source FROM car_configurations WHERE configuration_id = ?",
+            (result["candidate"]["configuration_id"],),
+        ).fetchone()[0] == "experiment"
+    finally:
+        connection.close()
+
+
+def test_create_experiment_candidate_does_not_create_missing_database(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "missing.sqlite3"
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    assert cli.main(["create-experiment-candidate", "plan"]) == 2
+    assert "database" in capsys.readouterr().err
+    assert not database_path.exists()
+
+
+def test_plan_experiment_records_explicit_retest_offline(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "experiments.sqlite3"
+    connection = open_database(database_path)
+    save_car_configuration(connection, CarConfiguration(
+        "base", "2000-01-01T00:00:00+00:00",
+        {"aerodynamics": "Balanced", "tyres_and_chassis": "Balanced"},
+        {"power_delivery": "Balanced"}, "baseline",
+    ))
+    connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+    manifest = {
+        "baseline_configuration_id": "base",
+        "options": {
+            "power_delivery": ["Balanced", "Attack"],
+            "aerodynamics": ["Balanced"],
+            "tyres_and_chassis": ["Balanced"],
+        },
+        "candidate": {
+            "power_delivery": "Attack", "aerodynamics": "Balanced", "tyres_and_chassis": "Balanced",
+        },
+        "candidate_previously_poor": True,
+        "retest_reason": "different conditions",
+        "rationale": "compare",
+    }
+    manifest_path = tmp_path / "proposal.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert cli.main(["plan-experiment", str(manifest_path)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["experiment"]["changed_parameters"]["retest_reason"] == "different conditions"
+    assert "not" in result["warning"]
+    assert cli.main(["create-experiment-candidate", result["experiment"]["experiment_id"]]) == 0
+    assert json.loads(capsys.readouterr().out)["candidate"]["energy_settings"]["power_delivery"] == "Attack"
+
+    del manifest["retest_reason"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert cli.main(["plan-experiment", str(manifest_path)]) == 2
+    assert "retest" in capsys.readouterr().err.lower()
+    del manifest["candidate_previously_poor"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert cli.main(["plan-experiment", str(manifest_path)]) == 2
+    assert capsys.readouterr().err
+    manifest["candidate_previously_poor"] = False
+    manifest["candidate"]["aerodynamics"] = "Unobserved"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert cli.main(["plan-experiment", str(manifest_path)]) == 2
+    assert "candidate" in capsys.readouterr().err.lower()
+    manifest_path.write_text('{"rationale":"first","rationale":"second"}', encoding="utf-8")
+    assert cli.main(["plan-experiment", str(manifest_path)]) == 2
+    assert "duplicate" in capsys.readouterr().err.lower()
+    connection = open_database(database_path)
+    assert connection.execute("SELECT COUNT(*) FROM experiments").fetchone()[0] == 1
+    connection.close()
 
 
 def test_rank_races_reports_saved_clean_results_offline(monkeypatch, capsys, tmp_path):
@@ -295,6 +493,18 @@ def test_evaluate_policy_uses_explicit_attempts_and_reports_unknown_rate(monkeyp
     assert saved["evaluation"]["clean_run_rate"] == 0
     assert saved["attempt_evidence"][0]["race_id"] == "attempt"
     assert "comparable" in history["warning"]
+    assert cli.main(["compare-policy-snapshots", unknown_snapshot_id, snapshot_id]) == 0
+    comparison = json.loads(capsys.readouterr().out)
+    assert comparison["comparison"]["baseline"]["clean_run_rate"] is None
+    assert comparison["comparison"]["clean_run_rate_delta"] is None
+    assert "overlap" in comparison["warning"]
+    assert cli.main(["compare-policy-snapshots", snapshot_id, "missing"]) == 2
+    assert "not found" in capsys.readouterr().err
+    assert cli.main(["policy-progress", "policy", "config"]) == 0
+    progress = json.loads(capsys.readouterr().out)
+    assert len(progress["progress"]["snapshots"]) == 2
+    assert progress["progress"]["snapshots"][0]["average_verified_distance"] is None
+    assert "overlap" in progress["warning"]
 
 
 def test_policy_history_reports_missing_database_or_policy(monkeypatch, capsys, tmp_path):
@@ -303,10 +513,52 @@ def test_policy_history_reports_missing_database_or_policy(monkeypatch, capsys, 
     assert cli.main(["policy-history", "missing"]) == 2
     assert "database" in capsys.readouterr().err.lower()
     assert not path.exists()
+    assert cli.main(["policy-progress", "missing", "config"]) == 2
+    assert "database" in capsys.readouterr().err.lower()
+    assert not path.exists()
     connection = open_database(path)
     connection.close()
     assert cli.main(["policy-history", "missing"]) == 2
     assert "policy" in capsys.readouterr().err.lower()
+
+
+def test_road_feature_report_is_offline_and_preserves_unknown_effects(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "features.sqlite3"
+    connection = open_database(database_path)
+    save_car_configuration(connection, CarConfiguration(
+        "config", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+    ))
+    connection.executemany(
+        "INSERT INTO races (race_id, configuration_id, target_distance) VALUES (?, 'config', 1480)",
+        [("race",), ("empty",)],
+    )
+    connection.commit()
+    save_road_feature_observation(connection, RoadFeatureObservation(
+        "feature", "race", "surge_strip", 100, lane=2, speed_effect=0, energy_effect=None,
+        evidence_ref="local evidence",
+    ))
+    connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+    assert cli.main(["road-feature-evidence", "race"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["race"]["configuration_id"] == "config"
+    assert result["observations"][0]["speed_effect"] == 0
+    assert result["observations"][0]["energy_effect"] is None
+    assert result["observations"][0]["evidence_ref"] == "local evidence"
+    assert "caus" in result["warning"]
+    assert cli.main(["road-feature-evidence", "empty"]) == 0
+    assert json.loads(capsys.readouterr().out)["observations"] == []
+    assert cli.main(["road-feature-evidence", "missing"]) == 2
+    assert "not found" in capsys.readouterr().err.lower()
+
+
+def test_road_feature_report_does_not_create_missing_database(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "missing.sqlite3"
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    assert cli.main(["road-feature-evidence", "race"]) == 2
+    assert "database" in capsys.readouterr().err.lower()
+    assert not database_path.exists()
 
 
 def test_compare_setups_reports_evidence_and_preview_exclusions_without_game(

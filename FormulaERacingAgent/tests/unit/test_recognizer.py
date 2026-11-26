@@ -9,8 +9,10 @@ from formula_e_agent.perception.game_state import (
     associate_detections,
 )
 from formula_e_agent.perception.recognizer import (
+    _merge_tyre_candidates,
     find_possible_barriers,
     find_possible_cones,
+    find_possible_player_appearances,
     find_possible_surge_strips,
     find_possible_tyres,
 )
@@ -55,6 +57,108 @@ def test_tyre_highlights_must_not_come_from_bright_background():
     cv2.ellipse(image, (510, 410), (13, 10), 0, 0, 360, (35, 40, 45), -1)
 
     assert find_possible_tyres(image, lane_edges=(257, 320, 386, 455)) == ()
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.625])
+def test_finds_lighter_resampled_tyre_candidate_without_duplicating_dark_candidate(scale):
+    image = np.full((490, 1199, 3), 90, dtype=np.uint8)
+    for center, value in ((400, 40), (700, 70)):
+        cv2.ellipse(image, (center, 410), (13, 10), 0, 0, 360, (value, value, value), -1)
+        cv2.line(image, (center - 5, 405), (center + 5, 408), (160, 165, 170), 2)
+        cv2.line(image, (center - 4, 411), (center + 6, 414), (160, 165, 170), 2)
+    cv2.ellipse(image, (900, 410), (13, 10), 0, 0, 360, (70, 70, 70), -1)
+    if scale != 1:
+        image = cv2.resize(image, None, fx=scale, fy=scale)
+    edges = tuple(round(y * scale) for y in (257, 320, 386, 455))
+
+    candidates = find_possible_tyres(image, lane_edges=edges)
+
+    assert len(candidates) == 2
+    assert candidates[0].left_x <= 400 * scale <= candidates[0].right_x
+    assert candidates[1].left_x <= 700 * scale <= candidates[1].right_x
+
+
+def test_tyre_candidate_merge_preserves_ambiguous_overlaps():
+    dark = [detection("possible_tyre_stack", 1, 10, 30), detection("possible_tyre_stack", 1, 25, 45)]
+    lighter = [detection("possible_tyre_stack", 1, 12, 42)]
+    assert len(_merge_tyre_candidates(dark, lighter)) == 3
+
+
+def test_tyre_candidate_allows_25_pixel_silhouette_but_not_taller_shape():
+    image = np.full((490, 1199, 3), 90, dtype=np.uint8)
+    for center, radius in ((400, 12), (700, 13)):
+        cv2.ellipse(image, (center, 410), (13, radius), 0, 0, 360, (40, 40, 40), -1)
+        cv2.line(image, (center - 5, 405), (center + 5, 408), (160, 165, 170), 2)
+        cv2.line(image, (center - 4, 411), (center + 6, 414), (160, 165, 170), 2)
+
+    candidates = find_possible_tyres(image, lane_edges=(257, 320, 386, 455))
+
+    assert len(candidates) == 1
+    assert candidates[0].left_x <= 400 <= candidates[0].right_x
+
+
+def test_tyre_candidate_rejects_tall_dark_shape_with_only_sparse_bright_pixels():
+    image = np.full((490, 1199, 3), 90, dtype=np.uint8)
+    cv2.ellipse(image, (400, 410), (13, 12), 0, 0, 360, (70, 70, 70), -1)
+    image[407, 396] = (160, 160, 160)
+    image[413, 404] = (160, 160, 160)
+
+    assert find_possible_tyres(image, lane_edges=(257, 320, 386, 455)) == ()
+
+
+def player_template():
+    template = np.full((18, 30, 3), 30, dtype=np.uint8)
+    cv2.rectangle(template, (4, 8), (25, 13), (220, 80, 40), -1)
+    cv2.rectangle(template, (12, 4), (17, 7), (240, 240, 240), -1)
+    cv2.circle(template, (8, 14), 3, (20, 20, 20), -1)
+    cv2.circle(template, (23, 14), 3, (20, 20, 20), -1)
+    return template
+
+
+def test_offline_player_appearance_returns_all_separate_matches_without_inferring_lane():
+    image = np.full((100, 200, 3), 50, dtype=np.uint8)
+    template = player_template()
+    image[12:30, 20:50] = template
+    image[65:83, 140:170] = template
+
+    result = find_possible_player_appearances(image, template, threshold=0.99)
+
+    assert {(item.left_x, item.top_y) for item in result.matches} == {(20, 12), (140, 65)}
+    assert all(item.similarity == pytest.approx(1) for item in result.matches)
+    assert result.truncated is False
+
+
+def test_player_appearance_reports_when_candidate_limit_is_reached():
+    template = player_template()
+    image = np.full((120, 450, 3), 50, dtype=np.uint8)
+    for x in range(10, 375, 33):
+        image[20:38, x:x + 30] = template
+    result = find_possible_player_appearances(image, template, threshold=0.99)
+    assert len(result.matches) == 10
+    assert result.truncated is True
+
+
+def test_player_appearance_reports_no_match_when_frame_is_unrelated():
+    image = np.full((100, 200, 3), 50, dtype=np.uint8)
+    result = find_possible_player_appearances(image, player_template(), threshold=0.99)
+    assert result.matches == ()
+    assert result.truncated is False
+
+
+@pytest.mark.parametrize("threshold", [0, -0.5, 1.01, float("nan"), True])
+def test_player_appearance_rejects_invalid_threshold(threshold):
+    with pytest.raises(ValueError):
+        find_possible_player_appearances(
+            np.zeros((50, 50, 3), dtype=np.uint8), player_template(), threshold=threshold
+        )
+
+
+def test_player_appearance_rejects_constant_or_oversized_templates():
+    image = np.zeros((40, 40, 3), dtype=np.uint8)
+    with pytest.raises(ValueError):
+        find_possible_player_appearances(image, np.full((5, 5, 3), (0, 0, 255), dtype=np.uint8), threshold=0.8)
+    with pytest.raises(ValueError):
+        find_possible_player_appearances(image, np.zeros((41, 5, 3), dtype=np.uint8), threshold=0.8)
 
 
 def associate(previous, current, *, now_ns=1_060_000_000, front=100, limit=30):

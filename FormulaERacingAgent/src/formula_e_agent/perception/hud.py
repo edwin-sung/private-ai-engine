@@ -37,6 +37,7 @@ class ResultTelemetry:
 class ResultObservation:
     verification: Literal["verified", "pending", "unknown"]
     telemetry: ResultTelemetry
+    observed_end_reason: Literal["charge_empty"] | None = None
 
 
 class _Locator(Protocol):
@@ -137,6 +138,29 @@ def _result_verification(text: str) -> Literal["verified", "pending", "unknown"]
     return "unknown"
 
 
+def _observed_end_reason(
+    text: str, verification: Literal["verified", "pending", "unknown"]
+) -> Literal["charge_empty"] | None:
+    if verification == "unknown":
+        return None
+    prefix = (
+        "run verified and saved."
+        if verification == "verified"
+        else "verifying... your previous leaderboard result stays unchanged until acceptance."
+    )
+    normalized = " ".join(text.casefold().split())
+    heading = "battery empty in calais"
+    detail = "battery empty (0%). the car rolled to a halt."
+    remainder = normalized[len(prefix):].lstrip() if normalized.startswith(prefix) else ""
+    if (
+        normalized.count("battery empty") == 2
+        and remainder.startswith(heading)
+        and remainder[len(heading):].lstrip().startswith(detail)
+    ):
+        return "charge_empty"
+    return None
+
+
 def _integer(text: str) -> int | None:
     try:
         return int(text.replace(",", ""))
@@ -190,7 +214,10 @@ def _result_telemetry(text: str) -> ResultTelemetry:
 
 def parse_visible_result(text: str) -> ResultObservation:
     """Parse evidenced result-overlay text without inferring unavailable values."""
-    return ResultObservation(_result_verification(text), _result_telemetry(text))
+    verification = _result_verification(text)
+    return ResultObservation(
+        verification, _result_telemetry(text), _observed_end_reason(text, verification)
+    )
 
 
 def read_visible_result(page: _VisiblePage) -> ResultObservation | None:
