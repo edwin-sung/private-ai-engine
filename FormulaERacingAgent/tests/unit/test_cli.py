@@ -7,6 +7,7 @@ import pytest
 
 from formula_e_agent import __main__ as cli
 from formula_e_agent.browser.session import AuthenticationRequiredError
+from formula_e_agent.experiments.runner import ExperimentProposal, SetupCombination, record_experiment_proposal
 from formula_e_agent.persistence.database import open_database
 from formula_e_agent.persistence.repository import (
     CarConfiguration,
@@ -24,6 +25,8 @@ class FakePage:
         return "Formula E"
 
     def locator(self, selector):
+        if selector == ".fc-guide-screen":
+            return EmptyGuideScreens()
         assert selector == "body"
         return self
 
@@ -38,6 +41,11 @@ class FakePage:
         return False
 
 
+class EmptyGuideScreens:
+    def count(self):
+        return 0
+
+
 class FakePlaywright:
     chromium = object()
 
@@ -46,6 +54,37 @@ class FakePlaywright:
 
     def __exit__(self, exception_type, exception, traceback):
         return False
+
+
+def test_evaluate_perception_scores_supplied_annotations_offline(monkeypatch, capsys, tmp_path):
+    source = tmp_path / "moments.json"
+    source.write_text(json.dumps([{
+        "id": "sample-1",
+        "expected": {"player_lane": 2, "obstacle_lanes": [1], "indicators": []},
+        "observed": {"player_lane": None, "obstacle_lanes": [], "indicators": []},
+    }]), encoding="utf-8")
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+
+    assert cli.main(["evaluate-perception", str(source)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["sample"]["unknown_moments"] == 1
+    assert result["sample"]["obstacle_lane_misses"] == 1
+    assert result["sample"]["sample_meets_95_percent"] is False
+    assert "not" in result["warning"]
+
+
+@pytest.mark.parametrize("data", [
+    "[]",
+    '[{"id": "one", "id": "two"}]',
+    '[{"id": "one", "expected": {}, "observed": {}}]',
+    '[{"id": "one", "expected": {"player_lane": 1, "obstacle_lanes": [], "indicators": []},'
+    ' "observed": {"player_lane": 1, "obstacle_lanes": null}}]',
+])
+def test_evaluate_perception_rejects_malformed_samples(capsys, tmp_path, data):
+    source = tmp_path / "moments.json"
+    source.write_text(data, encoding="utf-8")
+    assert cli.main(["evaluate-perception", str(source)]) == 2
+    assert "cannot evaluate perception" in capsys.readouterr().err
 
 
 def test_rank_races_reports_saved_clean_results_offline(monkeypatch, capsys, tmp_path):
@@ -66,6 +105,11 @@ def test_rank_races_reports_saved_clean_results_offline(monkeypatch, capsys, tmp
                 ("hit", 1480, 90, "ended_after_hit", 1, 1),
             ],
         )
+        connection.execute(
+            """INSERT INTO experiments VALUES
+               ('experiment', '2026-11-26', 'config-1', '{}', NULL, 'planned', 'compare')"""
+        )
+        connection.execute("UPDATE races SET experiment_id = 'experiment' WHERE race_id = 'hit'")
         connection.commit()
     finally:
         connection.close()
@@ -77,6 +121,11 @@ def test_rank_races_reports_saved_clean_results_offline(monkeypatch, capsys, tmp
     assert result["ranking"]["ranked"][0]["race_id"] == "finish"
     assert result["ranking"]["fastest_full_route"]["race_id"] == "finish"
     assert result["ranking"]["excluded"][0]["race_id"] == "hit"
+    assert cli.main(["rank-races", "--experiment", "experiment"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["filters"]["experiment_id"] == "experiment"
+    assert result["ranking"]["ranked"] == []
+    assert result["ranking"]["excluded"][0]["race_id"] == "hit"
 
 
 def test_rank_races_reports_missing_database_without_creating_it(monkeypatch, capsys, tmp_path):
@@ -85,6 +134,107 @@ def test_rank_races_reports_missing_database_without_creating_it(monkeypatch, ca
     assert cli.main(["rank-races"]) == 2
     assert "database" in capsys.readouterr().err.lower()
     assert not path.exists()
+
+
+def test_compare_layouts_reports_offline_matches_and_limitations(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "layout.sqlite3"
+    connection = open_database(path)
+    try:
+        save_car_configuration(connection, CarConfiguration("config", "2026-11-26", {}, {}, "baseline"))
+        connection.executemany(
+            "INSERT INTO races (race_id, configuration_id, target_distance) VALUES (?, 'config', 1480)",
+            [("first",), ("second",)],
+        )
+        connection.executemany(
+            "INSERT INTO road_feature_observations (observation_id, race_id, kind, route_distance, lane) "
+            "VALUES (?, ?, 'surge_strip', ?, 1)",
+            [("a", "first", 100), ("b", "second", 100.5)],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+    assert cli.main(["compare-layouts", "first", "second", "--tolerance-km", "1"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["comparison"]["matches"][0]["first"]["observation_id"] == "a"
+    assert result["comparison"]["matches"][0]["second"]["observation_id"] == "b"
+    assert "repeatability" in result["warning"]
+    assert "absence" in result["warning"]
+
+
+def test_compare_layouts_reports_errors_without_creating_database(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "missing.sqlite3"
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+    assert cli.main(["compare-layouts", "first", "second", "--tolerance-km", "1"]) == 2
+    assert "database" in capsys.readouterr().err.lower()
+    assert not path.exists()
+
+
+def test_experiment_summary_reports_recorded_status_and_linked_races(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "experiments.sqlite3"
+    connection = open_database(path)
+    try:
+        save_car_configuration(connection, CarConfiguration("config", "2026-11-26", {}, {}, "baseline"))
+        connection.execute(
+            """INSERT INTO experiments VALUES
+               ('experiment', '2026-11-26', 'config', '{"dimension":"power_delivery"}',
+                NULL, 'planned', 'compare')"""
+        )
+        connection.execute(
+            """INSERT INTO races (race_id, configuration_id, target_distance, experiment_id)
+               VALUES ('race', 'config', 1480, 'experiment')"""
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+    assert cli.main(["experiment-summary", "experiment"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["experiment"]["status"] == "planned"
+    assert result["experiment"]["race_ids"] == ["race"]
+    assert "prove" in result["warning"]
+    assert cli.main(["experiment-summary", "missing"]) == 2
+    assert "not found" in capsys.readouterr().err
+
+
+def test_link_experiment_race_saves_existing_records_without_game_access(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "experiments.sqlite3"
+    connection = open_database(path)
+    try:
+        save_car_configuration(connection, CarConfiguration(
+            "baseline", "2026-11-26", {"aerodynamics": "Balanced", "tyres_and_chassis": "Balanced"},
+            {"power_delivery": "Balanced"}, "baseline",
+        ))
+        record_experiment_proposal(
+            connection, experiment_id="experiment", baseline_configuration_id="baseline",
+            created_at="2026-11-26T01:00:00+00:00", rationale="compare",
+            proposal=ExperimentProposal(
+                SetupCombination("Attack", "Balanced", "Balanced"),
+                "power_delivery", "Balanced", "Attack", None,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO races (race_id, configuration_id, target_distance) VALUES ('race', 'baseline', 1480)"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+    assert cli.main(["link-experiment-race", "experiment", "race"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["experiment_id"] == "experiment"
+    assert result["race_id"] == "race"
+    assert "prove" in result["warning"]
+    connection = open_database(path)
+    try:
+        assert connection.execute("SELECT experiment_id FROM races WHERE race_id = 'race'").fetchone()[0] == "experiment"
+    finally:
+        connection.close()
+    assert cli.main(["link-experiment-race", "experiment", "missing"]) == 2
+    assert "not found" in capsys.readouterr().err
 
 
 def test_evaluate_policy_uses_explicit_attempts_and_reports_unknown_rate(monkeypatch, capsys, tmp_path):
@@ -290,12 +440,58 @@ def test_catalogue_command_prints_only_catalogue(monkeypatch, capsys, tmp_path):
         "Aerodynamics",
         "Tyres and chassis",
     ]
+    assert output["unobserved_guide_mechanics"] == ["surge strips", "slipstream"]
     connection = open_database(database_path)
     try:
         assert load_game_catalogue(
             connection,
             output["catalogue_id"],
         ).controls == ("Start your run",)
+    finally:
+        connection.close()
+
+
+def test_catalogue_persists_visible_guide_mechanics_and_reports_missing(monkeypatch, capsys, tmp_path):
+    class Guide:
+        def is_visible(self):
+            return True
+
+        def inner_text(self, *, timeout=None):
+            return (
+                "Recharge stripsDrive over surge strips to recharge. "
+                "Hit them in a row to build a chain that boosts each charge."
+                "Surge stripOnly collected on the ground. "
+                "Jumping over one counts as a miss and breaks the chain."
+            )
+
+    class Guides:
+        def count(self):
+            return 1
+
+        def nth(self, index):
+            assert index == 0
+            return Guide()
+
+    class GuidePage(FakePage):
+        def locator(self, selector):
+            return Guides() if selector == ".fc-guide-screen" else super().locator(selector)
+
+    path = tmp_path / "catalogue.sqlite3"
+    monkeypatch.setattr(cli, "sync_playwright", FakePlaywright)
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+
+    @contextmanager
+    def fake_attach(browser_type):
+        yield GuidePage()
+
+    monkeypatch.setattr(cli, "attach_to_game", fake_attach)
+    assert cli.main(["catalogue"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["unobserved_guide_mechanics"] == ["slipstream"]
+    connection = open_database(path)
+    try:
+        saved = load_game_catalogue(connection, output["catalogue_id"])
+        assert "Surge strips recharge on the ground; jumping over one breaks the chain" in saved.race_rules
     finally:
         connection.close()
 

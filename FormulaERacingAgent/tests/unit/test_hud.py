@@ -1,7 +1,109 @@
 import pytest
 
 from formula_e_agent.perception.game_state import GameScreen
-from formula_e_agent.perception.hud import parse_visible_hud, read_visible_hud
+from formula_e_agent.perception.hud import (
+    parse_visible_hud,
+    parse_visible_result,
+    read_visible_hud,
+    read_visible_result,
+)
+
+
+RESULT_TEXT = (
+    "Run verified and saved.Battery empty in Calais"
+    "Run telemetryThe pack drew 7478 kJ and regenerated 2824 kJ. "
+    "Neither replaces collecting strips.Surge strips20 / 20Best chain15"
+    "Hits taken1Regen38%Running time88.3 sExecution97%or press space to retry"
+)
+
+
+def test_parses_observed_result_telemetry_and_verification():
+    result = parse_visible_result(RESULT_TEXT)
+    assert result.verification == "verified"
+    assert result.telemetry.energy_drawn_kj == 7478
+    assert result.telemetry.energy_regenerated_kj == 2824
+    assert result.telemetry.strips_taken == 20
+    assert result.telemetry.strips_seen == 20
+    assert result.telemetry.best_chain == 15
+    assert result.telemetry.hits_taken == 1
+    assert result.telemetry.regen_percent == 38
+    assert result.telemetry.running_time_seconds == 88.3
+    assert result.telemetry.execution_percent == 97
+
+
+def test_telemetry_retains_zeroes_and_pending_verification():
+    result = parse_visible_result(
+        "Verifying... Your previous leaderboard result stays unchanged until acceptance."
+        "Run telemetryThe pack drew 0 kJ and regenerated 0 kJ."
+        "Surge strips0 / 0Best chain0Hits taken0Regen0%Running time0 sExecution0%"
+    )
+    assert result.verification == "pending"
+    assert result.telemetry.energy_drawn_kj == 0
+    assert result.telemetry.energy_regenerated_kj == 0
+    assert result.telemetry.strips_taken == 0
+    assert result.telemetry.strips_seen == 0
+    assert result.telemetry.hits_taken == 0
+
+
+def test_missing_or_conflicting_result_data_is_not_fabricated():
+    result = parse_visible_result(
+        "Run verified and saved.Verifying... Run telemetry"
+        "The pack drew 4 kJ and regenerated 2 kJ."
+        "Surge strips21 / 20Best chain15Best chain16Hits takenunknown"
+        "Regen38%Running timenot availableExecution97%"
+    )
+    assert result.verification == "unknown"
+    assert result.telemetry.energy_drawn_kj == 4
+    assert result.telemetry.strips_taken is None
+    assert result.telemetry.strips_seen is None
+    assert result.telemetry.best_chain is None
+    assert result.telemetry.hits_taken is None
+    assert result.telemetry.running_time_seconds is None
+    assert result.telemetry.regen_percent == 38
+    assert result.telemetry.execution_percent == 97
+
+
+@pytest.mark.parametrize("text", [
+    "No result",
+    "Some old text says Run verified and saved.",
+    "Run verified and saved.Run verified and saved.",
+])
+def test_unrecognized_or_ambiguous_verification_stays_unknown(text):
+    result = parse_visible_result(text)
+    assert result.verification == "unknown"
+    assert result.telemetry.energy_drawn_kj is None
+
+
+def test_duplicate_telemetry_sections_do_not_produce_results():
+    result = parse_visible_result(RESULT_TEXT + "Run telemetryHits taken0")
+    assert result.telemetry.hits_taken is None
+    assert result.telemetry.energy_drawn_kj is None
+
+
+@pytest.mark.parametrize("text", [
+    "Run telemetryThe pack drew -1 kJ and regenerated 2 kJ.",
+    "Run telemetryThe pack drew 1 kJ and regenerated NaN kJ.",
+    "Run telemetryThe pack drew 1 kJ and regenerated 2 kJ."
+    "The pack drew 1 kJ and regenerated 2 kJ.",
+])
+def test_ambiguous_or_malformed_pack_telemetry_is_unknown(text):
+    telemetry = parse_visible_result(text).telemetry
+    assert telemetry.energy_drawn_kj is None
+    assert telemetry.energy_regenerated_kj is None
+
+
+def test_malformed_and_duplicate_labels_do_not_supply_values():
+    telemetry = parse_visible_result(
+        "Run telemetrySurge strips1 / 2Surge strips1 / 2"
+        "Best chain1.5Hits taken-1Regen1,00%Running timeNaN sExecution101%"
+    ).telemetry
+    assert telemetry.strips_taken is None
+    assert telemetry.strips_seen is None
+    assert telemetry.best_chain is None
+    assert telemetry.hits_taken is None
+    assert telemetry.regen_percent is None
+    assert telemetry.running_time_seconds is None
+    assert telemetry.execution_percent == 101
 
 
 def test_parses_observed_hud_values_and_preserves_zero():
@@ -130,6 +232,25 @@ class FakePage:
             ".is-armed, .is-coast, .is-finish"
         )
         return self.chips
+
+
+def test_result_reader_uses_only_visible_result_overlay():
+    page = FakePage(text=RESULT_TEXT)
+    page.overlays["#fc-result"].text = RESULT_TEXT
+    assert read_visible_result(page) is None
+    page.overlays["#fc-result"].visible = True
+    assert read_visible_result(page).verification == "verified"
+
+
+def test_result_reader_propagates_visible_result_read_failures():
+    page = FakePage(result=True)
+
+    def unavailable(*, timeout=None):
+        raise RuntimeError("result text unavailable")
+
+    page.overlays["#fc-result"].inner_text = unavailable
+    with pytest.raises(RuntimeError, match="result text unavailable"):
+        read_visible_result(page)
 
 
 def test_reads_only_visible_status_indicators():

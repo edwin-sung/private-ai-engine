@@ -17,6 +17,7 @@ from playwright.sync_api import sync_playwright
 from formula_e_agent.browser.session import GameAccessError, attach_to_game
 from formula_e_agent.experiments.runner import (
     evaluate_policy_attempts,
+    link_recorded_race_to_experiment,
     rank_recorded_races,
     record_policy_evaluation,
 )
@@ -24,6 +25,7 @@ from formula_e_agent.experiments.setup_recommender import compare_setups
 from formula_e_agent.perception.game_state import (
     combine_catalogues,
     observe_visible_page,
+    unobserved_guide_mechanics,
     unobserved_setup_categories,
 )
 from formula_e_agent.perception.recognizer import (
@@ -32,9 +34,11 @@ from formula_e_agent.perception.recognizer import (
     find_possible_surge_strips,
     find_possible_tyres,
 )
+from formula_e_agent.perception.validation import evaluate_moment_accuracy, parse_annotated_moments
 from formula_e_agent.persistence.database import open_database
 from formula_e_agent.persistence.repository import (
     load_car_configuration,
+    load_experiment_summary,
     load_game_catalogue,
     load_policy_ancestry,
     load_policy_evaluation_snapshots,
@@ -42,6 +46,7 @@ from formula_e_agent.persistence.repository import (
     load_setup_measurements,
     save_game_catalogue,
 )
+from formula_e_agent.strategy.layout_model import compare_recorded_layouts
 
 
 def default_database_path() -> Path:
@@ -74,6 +79,7 @@ def _catalogue(previous_id: str | None) -> int:
         if not output[name]
     ]
     output["unobserved_setup_categories"] = unobserved_setup_categories(catalogue)
+    output["unobserved_guide_mechanics"] = unobserved_guide_mechanics(catalogue)
     print(json.dumps(output, indent=2))
     return 0
 
@@ -125,6 +131,33 @@ def _inspect_frame(path: Path, lane_edges: tuple[int, int, int, int]) -> int:
     return 0
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def _evaluate_perception(path: Path) -> int:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+        report = evaluate_moment_accuracy(parse_annotated_moments(data))
+    except (OSError, UnicodeError, ValueError) as error:
+        print(f"formula-e-agent: cannot evaluate perception: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "sample": asdict(report),
+        "warning": (
+            "Scores supplied annotations and observations only; it does not run perception, verify "
+            "annotations, sample independence or representativeness, establish SC-003, or measure "
+            "SC-010 update rate and action freshness. Do not use for driving."
+        ),
+    }, indent=2, allow_nan=False))
+    return 0
+
+
 def _compare_setups(evaluation_id: str) -> int:
     path = default_database_path()
     if not path.is_file():
@@ -159,7 +192,9 @@ def _compare_setups(evaluation_id: str) -> int:
     return 0 if comparison.frontier else 2
 
 
-def _rank_races(configuration_id: str | None, policy_version_id: str | None) -> int:
+def _rank_races(
+    configuration_id: str | None, policy_version_id: str | None, experiment_id: str | None,
+) -> int:
     path = default_database_path()
     if not path.is_file():
         print(f"formula-e-agent: race database not found: {path}", file=sys.stderr)
@@ -167,18 +202,88 @@ def _rank_races(configuration_id: str | None, policy_version_id: str | None) -> 
     try:
         with closing(open_database(path)) as connection:
             ranking = rank_recorded_races(
-                connection, configuration_id=configuration_id, policy_version_id=policy_version_id
+                connection, configuration_id=configuration_id,
+                policy_version_id=policy_version_id, experiment_id=experiment_id,
             )
     except (ValueError, sqlite3.Error) as error:
         print(f"formula-e-agent: cannot rank races: {error}", file=sys.stderr)
         return 2
     print(json.dumps({
         "status": "available" if ranking.ranked else "no_clean_results",
-        "filters": {"configuration_id": configuration_id, "policy_version_id": policy_version_id},
+        "filters": {
+            "configuration_id": configuration_id, "policy_version_id": policy_version_id,
+            "experiment_id": experiment_id,
+        },
         "ranking": asdict(ranking),
-        "warning": "Matching target distances do not establish that race conditions are comparable.",
+        "warning": (
+            "Matching target distances and experiment links do not establish "
+            "that race conditions are comparable."
+        ),
     }, indent=2, allow_nan=False))
     return 0 if ranking.ranked else 2
+
+
+def _compare_layouts(first: str, second: str, tolerance_km: float) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: race database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        with closing(open_database(path)) as connection:
+            comparison = compare_recorded_layouts(connection, first, second, tolerance_km=tolerance_km)
+        output = json.dumps({
+            "first_race_id": first,
+            "second_race_id": second,
+            "tolerance_km": tolerance_km,
+            "comparison": asdict(comparison),
+            "warning": (
+                "Matches do not establish repeatability or comparable conditions; unmatched records "
+                "do not establish feature absence. Do not use this comparison for driving."
+            ),
+        }, indent=2, allow_nan=False)
+    except (LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot compare layouts: {error}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
+
+
+def _experiment_summary(experiment_id: str) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: experiment database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        with closing(open_database(path)) as connection:
+            summary = load_experiment_summary(connection, experiment_id)
+        output = json.dumps({
+            "experiment": asdict(summary),
+            "warning": "Recorded links and status do not prove a controlled comparison or that a setup was fitted.",
+        }, indent=2, allow_nan=False)
+    except (LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot load experiment: {error}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
+
+
+def _link_experiment_race(experiment_id: str, race_id: str) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: experiment database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        with closing(open_database(path)) as connection:
+            link_recorded_race_to_experiment(connection, experiment_id, race_id)
+    except (LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot link experiment race: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "experiment_id": experiment_id,
+        "race_id": race_id,
+        "warning": "A recorded link does not prove a controlled comparison or that a setup was fitted.",
+    }, indent=2))
+    return 0
 
 
 def _evaluate_policy(
@@ -265,16 +370,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar=("TOP", "DIVIDER1", "DIVIDER2", "BOTTOM"),
         help="four calibrated lane boundaries in image pixels",
     )
+    perception_parser = commands.add_parser(
+        "evaluate-perception", help="score supplied annotated moments offline"
+    )
+    perception_parser.add_argument("sample", type=Path, help="path to annotated moments JSON")
     comparison_parser = commands.add_parser(
         "compare-setups",
         help="compare saved controlled measurements offline",
     )
     comparison_parser.add_argument("evaluation_id", help="saved setup evaluation identifier")
+    experiment_parser = commands.add_parser(
+        "experiment-summary", help="show a saved experiment and its linked race identifiers offline"
+    )
+    experiment_parser.add_argument("experiment_id", help="saved experiment identifier")
+    link_parser = commands.add_parser(
+        "link-experiment-race", help="link an existing race to a planned experiment offline"
+    )
+    link_parser.add_argument("experiment_id", help="saved experiment identifier")
+    link_parser.add_argument("race_id", help="saved race identifier")
     ranking_parser = commands.add_parser(
         "rank-races", help="rank stored clean verified races offline"
     )
     ranking_parser.add_argument("--configuration", help="restrict to a configuration identifier")
     ranking_parser.add_argument("--policy", help="restrict to a policy version identifier")
+    ranking_parser.add_argument("--experiment", help="restrict to an experiment identifier")
+    layout_parser = commands.add_parser(
+        "compare-layouts", help="compare two races' recorded road features offline"
+    )
+    layout_parser.add_argument("first", help="first race identifier")
+    layout_parser.add_argument("second", help="second race identifier")
+    layout_parser.add_argument(
+        "--tolerance-km", type=float, required=True, help="maximum route-distance difference in game-km"
+    )
     policy_parser = commands.add_parser(
         "evaluate-policy", help="evaluate an explicit set of recorded attempts offline"
     )
@@ -296,10 +423,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.command == "inspect-frame":
             edges = arguments.lane_edges
             return _inspect_frame(arguments.image, (edges[0], edges[1], edges[2], edges[3]))
+        if arguments.command == "evaluate-perception":
+            return _evaluate_perception(arguments.sample)
         if arguments.command == "compare-setups":
             return _compare_setups(arguments.evaluation_id)
+        if arguments.command == "experiment-summary":
+            return _experiment_summary(arguments.experiment_id)
+        if arguments.command == "link-experiment-race":
+            return _link_experiment_race(arguments.experiment_id, arguments.race_id)
         if arguments.command == "rank-races":
-            return _rank_races(arguments.configuration, arguments.policy)
+            return _rank_races(arguments.configuration, arguments.policy, arguments.experiment)
+        if arguments.command == "compare-layouts":
+            return _compare_layouts(arguments.first, arguments.second, arguments.tolerance_km)
         if arguments.command == "evaluate-policy":
             return _evaluate_policy(
                 arguments.policy, arguments.configuration, arguments.attempts, save=arguments.save

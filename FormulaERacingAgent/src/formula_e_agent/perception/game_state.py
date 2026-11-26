@@ -187,6 +187,14 @@ class _TextLocator(Protocol):
     def inner_text(self, *, timeout: float | None = None) -> str: ...
 
 
+class _PageLocator(_TextLocator, Protocol):
+    def count(self) -> int: ...
+
+    def nth(self, index: int) -> _PageLocator: ...
+
+    def is_visible(self) -> bool: ...
+
+
 class _SelectedOption(_TextLocator, Protocol):
     def count(self) -> int: ...
 
@@ -202,7 +210,7 @@ class _SelectLocator(Protocol):
 class _VisiblePage(Protocol):
     def title(self) -> str: ...
 
-    def locator(self, selector: str) -> _TextLocator: ...
+    def locator(self, selector: str) -> _PageLocator: ...
 
     def get_by_label(self, label: str, *, exact: bool) -> _SelectLocator: ...
 
@@ -248,6 +256,26 @@ _GUIDE_RULES = {
         "Your furthest run sets your leaderboard place."
     ): "Furthest run determines leaderboard place",
 }
+_GUIDE_MECHANICS = (
+    (
+        "surge strips",
+        "Recharge stripsDrive over surge strips to recharge. Hit them in a row to build a chain that boosts each charge."
+        "Surge stripOnly collected on the ground. Jumping over one counts as a miss and breaks the chain.",
+        (
+            "Consecutive surge strips build a chain that boosts charge",
+            "Surge strips recharge on the ground; jumping over one breaks the chain",
+        ),
+    ),
+    (
+        "slipstream",
+        "SlipstreamFollow a car in your lane to catch a tow and use less charge at speed. DRAFTING shows while it works."
+        "SlipstreamGet your nose onto the blue strip behind the car. In the last car length behind it there is no tow.",
+        (
+            "A same-lane tow reduces charge use at speed while DRAFTING shows",
+            "No tow is available in the last car length behind a car",
+        ),
+    ),
+)
 _OPTION_LABELS = (
     "Power delivery",
     "Balanced",
@@ -417,6 +445,25 @@ def _visible_setup_options(
     return tuple(observations), setup_visible
 
 
+def _visible_guide_mechanics(page: _VisiblePage) -> tuple[str, ...]:
+    screens = page.locator(".fc-guide-screen")
+    known = {"".join(text.split()).casefold(): facts for _, text, facts in _GUIDE_MECHANICS}
+    facts: list[str] = []
+    for index in range(screens.count()):
+        screen = screens.nth(index)
+        if screen.is_visible():
+            text = screen.inner_text(timeout=5_000)
+            facts.extend(known.get("".join(text.split()).casefold(), ()))
+    return tuple(dict.fromkeys(facts))
+
+
+def unobserved_guide_mechanics(catalogue: GameCatalogue) -> tuple[str, ...]:
+    return tuple(
+        name for name, _, facts in _GUIDE_MECHANICS
+        if not all(fact in catalogue.race_rules for fact in facts)
+    )
+
+
 def unobserved_setup_categories(catalogue: GameCatalogue) -> tuple[str, ...]:
     return tuple(
         category
@@ -432,6 +479,8 @@ def observe_visible_page(page: _VisiblePage) -> GameObservation:
     title = page.title()
     visible_text = page.locator("body").inner_text(timeout=5_000)
     catalogue = catalogue_from_visible_text(visible_text)
+    mechanics = _visible_guide_mechanics(page)
+    catalogue = replace(catalogue, race_rules=tuple(dict.fromkeys((*catalogue.race_rules, *mechanics))))
     controls = tuple(VisibleControl(label) for label in catalogue.controls)
     route = tuple(
         RouteObservation(line)

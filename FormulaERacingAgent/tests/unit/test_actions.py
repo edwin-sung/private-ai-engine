@@ -127,3 +127,68 @@ def test_invalid_action_is_never_sent():
     with pytest.raises(ValueError, match="action"):
         control.hold("restart")
     assert keyboard.events == []
+
+
+def test_safety_and_key_release_failures_are_both_reported():
+    keyboard = FakeKeyboard()
+    current = [SAFE]
+
+    def read_safety():
+        if current[0] is None:
+            raise RuntimeError("safety unavailable")
+        return current[0]
+
+    control = GuardedInput(keyboard, read_safety=read_safety)
+    control.hold("lane_up")
+    current[0] = None
+    keyboard.fail_up = True
+    with pytest.raises(ExceptionGroup) as caught:
+        control.refresh()
+    assert [str(error) for error in caught.value.exceptions] == ["safety unavailable", "up failed"]
+    keyboard.fail_up = False
+    control.release_all()
+    assert keyboard.events == [("down", "Up"), ("up", "Up"), ("up", "Up")]
+
+
+def test_keydown_and_failed_cleanup_are_both_reported():
+    keyboard = FakeKeyboard()
+    keyboard.fail_down = True
+    keyboard.fail_up = True
+    control = GuardedInput(keyboard, read_safety=lambda: SAFE)
+    with pytest.raises(ExceptionGroup) as caught:
+        control.hold("jump")
+    assert [str(error) for error in caught.value.exceptions] == ["down failed", "up failed"]
+    keyboard.fail_up = False
+    control.release_all()
+    assert keyboard.events == [("down", "Space"), ("up", "Space"), ("up", "Space")]
+
+
+def test_invalid_action_and_failed_cleanup_are_both_reported():
+    keyboard = FakeKeyboard()
+    control = GuardedInput(keyboard, read_safety=lambda: SAFE)
+    control.hold("lane_up")
+    keyboard.fail_up = True
+    with pytest.raises(ExceptionGroup) as caught:
+        control.hold("restart")
+    assert isinstance(caught.value.exceptions[0], ValueError)
+    assert str(caught.value.exceptions[1]) == "up failed"
+    keyboard.fail_up = False
+    control.release_all()
+
+
+def test_interrupted_keydown_still_attempts_release_and_preserves_interruption():
+    class InterruptedKeyboard(FakeKeyboard):
+        def down(self, key):
+            self.events.append(("down", key))
+            raise KeyboardInterrupt("interrupted")
+
+    keyboard = InterruptedKeyboard()
+    keyboard.fail_up = True
+    control = GuardedInput(keyboard, read_safety=lambda: SAFE)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        control.hold("jump")
+    assert isinstance(caught.value.exceptions[0], KeyboardInterrupt)
+    assert str(caught.value.exceptions[1]) == "up failed"
+    keyboard.fail_up = False
+    control.release_all()
+    assert keyboard.events == [("down", "Space"), ("up", "Space"), ("up", "Space")]

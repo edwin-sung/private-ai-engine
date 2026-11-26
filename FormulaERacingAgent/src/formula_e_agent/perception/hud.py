@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, replace
-from typing import Protocol
+from typing import Literal, Protocol
 
 from formula_e_agent.perception.game_state import GameScreen
 
@@ -18,6 +18,25 @@ class HudObservation:
     visible_indicators: tuple[str, ...] | None = None
     distance_km: float | None = None
     route_length_km: float | None = None
+
+
+@dataclass(frozen=True)
+class ResultTelemetry:
+    energy_drawn_kj: float | None = None
+    energy_regenerated_kj: float | None = None
+    strips_taken: int | None = None
+    strips_seen: int | None = None
+    best_chain: int | None = None
+    hits_taken: int | None = None
+    regen_percent: float | None = None
+    running_time_seconds: float | None = None
+    execution_percent: float | None = None
+
+
+@dataclass(frozen=True)
+class ResultObservation:
+    verification: Literal["verified", "pending", "unknown"]
+    telemetry: ResultTelemetry
 
 
 class _Locator(Protocol):
@@ -43,6 +62,16 @@ _CHARGE_LABEL = re.compile(r"^CHARGE\b", re.IGNORECASE)
 _ROUTE_DISTANCE = re.compile(rf"^({_NUMBER})\s*km$", re.IGNORECASE)
 _ROUTE_TOTAL = re.compile(rf"^OF\s+({_NUMBER})\s*km$", re.IGNORECASE)
 _ROUTE_TOTAL_LABEL = re.compile(r"^OF\b", re.IGNORECASE)
+_COUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+_TELEMETRY_LABEL = re.compile(
+    r"Surge strips|Best chain|Hits taken|Regen(?!erated)|Running time|Execution",
+    re.IGNORECASE,
+)
+_PACK_LABEL = re.compile(r"\bThe pack drew\b", re.IGNORECASE)
+_PACK_VALUES = re.compile(
+    rf"The pack drew\s+({_NUMBER})\s*kJ\s+and\s+regenerated\s+({_NUMBER})\s*kJ\.",
+    re.IGNORECASE,
+)
 _INDICATORS = (
     ".is-surge, .is-draft, .is-downhill, .is-integrity, "
     ".is-armed, .is-coast, .is-finish"
@@ -95,6 +124,81 @@ def _route_distances(lines: list[str]) -> tuple[float | None, float | None]:
     if not pairs or any(pair != pairs[0] for pair in pairs):
         return None, None
     return pairs[0]
+
+
+def _result_verification(text: str) -> Literal["verified", "pending", "unknown"]:
+    normalized = text.strip().casefold()
+    verified = "run verified and saved."
+    pending = "verifying..."
+    if normalized.startswith(verified) and normalized.count(verified) == 1 and pending not in normalized:
+        return "verified"
+    if normalized.startswith(pending) and normalized.count(pending) == 1 and verified not in normalized:
+        return "pending"
+    return "unknown"
+
+
+def _integer(text: str) -> int | None:
+    try:
+        return int(text.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _result_telemetry(text: str) -> ResultTelemetry:
+    sections = list(re.finditer(r"Run telemetry", text, re.IGNORECASE))
+    if len(sections) != 1:
+        return ResultTelemetry()
+    section = text[sections[0].end():]
+    labels = list(_TELEMETRY_LABEL.finditer(section))
+    segments: dict[str, list[str]] = {}
+    for index, label in enumerate(labels):
+        end = labels[index + 1].start() if index + 1 < len(labels) else len(section)
+        segments.setdefault(label.group().casefold(), []).append(section[label.end():end].strip())
+
+    def value(label: str, pattern: str) -> re.Match[str] | None:
+        candidates = segments.get(label, [])
+        if len(candidates) != 1:
+            return None
+        return re.fullmatch(pattern, candidates[0], re.IGNORECASE)
+
+    packs = list(_PACK_LABEL.finditer(section))
+    pack = _PACK_VALUES.match(section, packs[0].start()) if len(packs) == 1 else None
+    drawn = _number(pack.group(1)) if pack else None
+    regenerated = _number(pack.group(2)) if pack else None
+    strips = value("surge strips", rf"({_COUNT})\s*/\s*({_COUNT})")
+    taken = _integer(strips.group(1)) if strips else None
+    seen = _integer(strips.group(2)) if strips else None
+    if taken is None or seen is None or taken > seen:
+        taken = seen = None
+    chain = value("best chain", rf"({_COUNT})")
+    hits = value("hits taken", rf"({_COUNT})")
+    regen = value("regen", rf"({_NUMBER})\s*%")
+    running_time = value("running time", rf"({_NUMBER})\s*s")
+    execution = value("execution", rf"({_NUMBER})\s*%(?:\s*or\s+press\s+space\s+to\s+retry)?")
+    return ResultTelemetry(
+        energy_drawn_kj=drawn,
+        energy_regenerated_kj=regenerated,
+        strips_taken=taken,
+        strips_seen=seen,
+        best_chain=_integer(chain.group(1)) if chain else None,
+        hits_taken=_integer(hits.group(1)) if hits else None,
+        regen_percent=_number(regen.group(1)) if regen else None,
+        running_time_seconds=_number(running_time.group(1)) if running_time else None,
+        execution_percent=_number(execution.group(1)) if execution else None,
+    )
+
+
+def parse_visible_result(text: str) -> ResultObservation:
+    """Parse evidenced result-overlay text without inferring unavailable values."""
+    return ResultObservation(_result_verification(text), _result_telemetry(text))
+
+
+def read_visible_result(page: _VisiblePage) -> ResultObservation | None:
+    """Read the result only when its overlay is visible."""
+    result = page.locator("#fc-result")
+    if not result.is_visible():
+        return None
+    return parse_visible_result(result.inner_text(timeout=5_000))
 
 
 def parse_visible_hud(text: str) -> HudObservation:

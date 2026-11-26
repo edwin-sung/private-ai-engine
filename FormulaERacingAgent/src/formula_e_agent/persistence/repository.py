@@ -23,6 +23,18 @@ class CarConfiguration:
 
 
 @dataclass(frozen=True)
+class ExperimentSummary:
+    experiment_id: str
+    created_at: str
+    baseline_configuration_id: str
+    changed_parameters: dict[str, Any]
+    policy_version_id: str | None
+    status: str
+    rationale: str
+    race_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class SetupEvaluation:
     evaluation_id: str
     started_at: str
@@ -100,6 +112,283 @@ class PolicyEvaluationSnapshot:
     method_version: str
     evaluation: dict[str, Any]
     attempt_evidence: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class DrivingDecision:
+    decision_id: str
+    race_id: str
+    observed_at: str
+    frame_age_ms: float | None
+    state: dict[str, Any]
+    tactic: str
+    action: dict[str, Any]
+    rationale: str | None = None
+    outcome: dict[str, Any] | None = None
+    reward: float | None = None
+    latency_ms: float | None = None
+    evidence_ref: str | None = None
+
+
+@dataclass(frozen=True)
+class RoadFeatureObservation:
+    observation_id: str
+    race_id: str
+    kind: str
+    route_distance: float
+    lane: int | None = None
+    coverage: str | None = None
+    distance_interval: dict[str, Any] | None = None
+    speed_effect: float | None = None
+    energy_effect: float | None = None
+    time_effect: float | None = None
+    decision_id: str | None = None
+    evidence_ref: str | None = None
+
+
+_DECISION_TACTICS = frozenset({
+    "avoid", "ride_trail", "wait_for_strip", "late_lane_change",
+    "jump_lane_change", "tow_lane_change", "abandon_after_hit", "none",
+})
+
+
+def _decision_timestamp(value: str) -> datetime:
+    try:
+        result = datetime.fromisoformat(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Decision observation time must be an ISO timestamp with timezone.") from error
+    if result.utcoffset() is None:
+        raise ValueError("Decision observation time must include a timezone.")
+    return result.astimezone(timezone.utc)
+
+
+def _finite_number(value: object, name: str, *, nonnegative: bool = False) -> None:
+    if (
+        isinstance(value, bool) or not isinstance(value, (int, float))
+        or not math.isfinite(value) or (nonnegative and value < 0)
+    ):
+        raise ValueError(f"{name} must be a {'non-negative ' if nonnegative else ''}finite number.")
+
+
+def _json_object(value: object, name: str) -> str:
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be a JSON object.")
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False)
+
+
+def save_driving_decision(connection: sqlite3.Connection, decision: DrivingDecision) -> None:
+    for identifier in (decision.decision_id, decision.race_id):
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("Decision and race identifiers must be nonempty.")
+    observed = _decision_timestamp(decision.observed_at).isoformat(timespec="microseconds")
+    if decision.frame_age_ms is not None:
+        _finite_number(decision.frame_age_ms, "Frame age", nonnegative=True)
+    if not isinstance(decision.tactic, str) or decision.tactic not in _DECISION_TACTICS:
+        raise ValueError("Unknown decision tactic.")
+    state = _json_object(decision.state, "Decision state")
+    action = _json_object(decision.action, "Decision action")
+    outcome = None if decision.outcome is None else _json_object(decision.outcome, "Decision outcome")
+    if decision.reward is not None:
+        _finite_number(decision.reward, "Reward")
+    if decision.latency_ms is not None:
+        _finite_number(decision.latency_ms, "Latency", nonnegative=True)
+    if decision.rationale is not None and not isinstance(decision.rationale, str):
+        raise ValueError("Decision rationale must be text.")
+    if decision.evidence_ref is not None and not isinstance(decision.evidence_ref, str):
+        raise ValueError("Decision evidence reference must be text.")
+    connection.execute("SAVEPOINT save_driving_decision")
+    try:
+        if connection.execute(
+            "SELECT 1 FROM races WHERE race_id = ?", (decision.race_id,)
+        ).fetchone() is None:
+            raise LookupError(f"Race not found: {decision.race_id}")
+        connection.execute(
+            """INSERT INTO driving_decisions (
+                   decision_id, race_id, observed_at, frame_age_ms, state_json, tactic,
+                   action_json, rationale, outcome_json, reward, latency_ms, evidence_ref
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                decision.decision_id, decision.race_id, observed, decision.frame_age_ms,
+                state, decision.tactic, action, decision.rationale, outcome,
+                decision.reward, decision.latency_ms, decision.evidence_ref,
+            ),
+        )
+    except BaseException:
+        connection.execute("ROLLBACK TO SAVEPOINT save_driving_decision")
+        connection.execute("RELEASE SAVEPOINT save_driving_decision")
+        raise
+    connection.execute("RELEASE SAVEPOINT save_driving_decision")
+
+
+def complete_driving_decision(
+    connection: sqlite3.Connection,
+    decision_id: str,
+    *,
+    outcome: dict[str, Any],
+    reward: float | None = None,
+    latency_ms: float | None = None,
+) -> None:
+    if not isinstance(decision_id, str) or not decision_id.strip():
+        raise ValueError("Decision identifier must be nonempty.")
+    outcome_json = _json_object(outcome, "Decision outcome")
+    if reward is not None:
+        _finite_number(reward, "Reward")
+    if latency_ms is not None:
+        _finite_number(latency_ms, "Latency", nonnegative=True)
+    connection.execute("SAVEPOINT complete_driving_decision")
+    try:
+        cursor = connection.execute(
+            """UPDATE driving_decisions
+               SET outcome_json = ?, reward = COALESCE(?, reward),
+                   latency_ms = COALESCE(?, latency_ms)
+               WHERE decision_id = ? AND outcome_json IS NULL""",
+            (outcome_json, reward, latency_ms, decision_id),
+        )
+        if cursor.rowcount == 0:
+            if connection.execute(
+                "SELECT 1 FROM driving_decisions WHERE decision_id = ?", (decision_id,)
+            ).fetchone() is None:
+                raise LookupError(f"Decision not found: {decision_id}")
+            raise ValueError("Decision outcome has already been recorded.")
+    except BaseException:
+        connection.execute("ROLLBACK TO SAVEPOINT complete_driving_decision")
+        connection.execute("RELEASE SAVEPOINT complete_driving_decision")
+        raise
+    connection.execute("RELEASE SAVEPOINT complete_driving_decision")
+
+
+def load_driving_decisions(
+    connection: sqlite3.Connection, race_id: str
+) -> tuple[DrivingDecision, ...]:
+    if connection.execute("SELECT 1 FROM races WHERE race_id = ?", (race_id,)).fetchone() is None:
+        raise LookupError(f"Race not found: {race_id}")
+    rows = connection.execute(
+        "SELECT * FROM driving_decisions WHERE race_id = ?", (race_id,)
+    ).fetchall()
+    decisions = [
+        DrivingDecision(
+            decision_id=row["decision_id"], race_id=row["race_id"],
+            observed_at=row["observed_at"], frame_age_ms=row["frame_age_ms"],
+            state=json.loads(row["state_json"]), tactic=row["tactic"],
+            action=json.loads(row["action_json"]), rationale=row["rationale"],
+            outcome=None if row["outcome_json"] is None else json.loads(row["outcome_json"]),
+            reward=row["reward"], latency_ms=row["latency_ms"], evidence_ref=row["evidence_ref"],
+        )
+        for row in rows
+    ]
+    decisions.sort(key=lambda decision: (_decision_timestamp(decision.observed_at), decision.decision_id))
+    return tuple(decisions)
+
+
+def save_road_feature_observation(
+    connection: sqlite3.Connection, observation: RoadFeatureObservation
+) -> None:
+    for identifier in (observation.observation_id, observation.race_id):
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("Observation and race identifiers must be nonempty.")
+    if observation.kind not in (
+        "surge_strip", "slipstream_trail", "car", "static_obstacle", "downhill", "lane_hint"
+    ):
+        raise ValueError("Unknown road-feature kind.")
+    _finite_number(observation.route_distance, "Route distance", nonnegative=True)
+    if observation.lane is not None and (
+        type(observation.lane) is not int or observation.lane not in (1, 2, 3)
+    ):
+        raise ValueError("Road-feature lane must be 1, 2, 3 or unknown.")
+    if observation.coverage is not None and (
+        observation.kind != "surge_strip"
+        or observation.coverage not in ("whole", "partial", "missed", "jumped")
+    ):
+        raise ValueError("Coverage is only valid for a surge strip.")
+    interval_json = None
+    if observation.distance_interval is not None:
+        interval_json = _json_object(observation.distance_interval, "Distance interval")
+        if not set(observation.distance_interval).issubset({"start", "end"}):
+            raise ValueError("Distance interval may contain only start and end.")
+        start = observation.distance_interval.get("start")
+        end = observation.distance_interval.get("end")
+        for value in (start, end):
+            if value is not None:
+                _finite_number(value, "Distance interval endpoint", nonnegative=True)
+        if start is not None and end is not None and start > end:
+            raise ValueError("Distance interval start must not exceed its end.")
+    for value in (observation.speed_effect, observation.energy_effect, observation.time_effect):
+        if value is not None:
+            _finite_number(value, "Measured effect")
+    if observation.decision_id is not None and (
+        not isinstance(observation.decision_id, str) or not observation.decision_id.strip()
+    ):
+        raise ValueError("Decision identifier must be nonempty when provided.")
+    if observation.evidence_ref is not None and not isinstance(observation.evidence_ref, str):
+        raise ValueError("Observation evidence reference must be text.")
+    connection.execute("SAVEPOINT save_road_feature_observation")
+    try:
+        if connection.execute(
+            "SELECT 1 FROM races WHERE race_id = ?", (observation.race_id,)
+        ).fetchone() is None:
+            raise LookupError(f"Race not found: {observation.race_id}")
+        if observation.decision_id is not None:
+            decision = connection.execute(
+                "SELECT race_id FROM driving_decisions WHERE decision_id = ?",
+                (observation.decision_id,),
+            ).fetchone()
+            if decision is None:
+                raise LookupError(f"Decision not found: {observation.decision_id}")
+            if decision["race_id"] != observation.race_id:
+                raise ValueError("Observation and decision must belong to the same race.")
+        connection.execute(
+            """INSERT INTO road_feature_observations (
+                   observation_id, race_id, decision_id, kind, route_distance, lane, coverage,
+                   distance_interval_json, speed_effect, energy_effect, time_effect, evidence_ref
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                observation.observation_id, observation.race_id, observation.decision_id,
+                observation.kind, observation.route_distance, observation.lane, observation.coverage,
+                interval_json, observation.speed_effect, observation.energy_effect,
+                observation.time_effect, observation.evidence_ref,
+            ),
+        )
+    except BaseException:
+        connection.execute("ROLLBACK TO SAVEPOINT save_road_feature_observation")
+        connection.execute("RELEASE SAVEPOINT save_road_feature_observation")
+        raise
+    connection.execute("RELEASE SAVEPOINT save_road_feature_observation")
+
+
+def load_road_feature_observations(
+    connection: sqlite3.Connection, race_id: str
+) -> tuple[RoadFeatureObservation, ...]:
+    if connection.execute("SELECT 1 FROM races WHERE race_id = ?", (race_id,)).fetchone() is None:
+        raise LookupError(f"Race not found: {race_id}")
+    rows = connection.execute(
+        """SELECT * FROM road_feature_observations WHERE race_id = ?
+           ORDER BY route_distance, observation_id""",
+        (race_id,),
+    ).fetchall()
+    if connection.execute(
+        """SELECT 1 FROM road_feature_observations AS feature
+           LEFT JOIN driving_decisions AS decision ON decision.decision_id = feature.decision_id
+           WHERE feature.race_id = ? AND feature.decision_id IS NOT NULL
+             AND (decision.decision_id IS NULL OR decision.race_id != feature.race_id)
+           LIMIT 1""",
+        (race_id,),
+    ).fetchone() is not None:
+        raise ValueError("A road feature is linked to a missing decision or a different race.")
+    return tuple(
+        RoadFeatureObservation(
+            observation_id=row["observation_id"], race_id=row["race_id"],
+            kind=row["kind"], route_distance=row["route_distance"], lane=row["lane"],
+            coverage=row["coverage"],
+            distance_interval=(
+                None if row["distance_interval_json"] is None
+                else json.loads(row["distance_interval_json"])
+            ),
+            speed_effect=row["speed_effect"], energy_effect=row["energy_effect"],
+            time_effect=row["time_effect"], decision_id=row["decision_id"],
+            evidence_ref=row["evidence_ref"],
+        )
+        for row in rows
+    )
 
 
 def insert_policy_evaluation_snapshot(
@@ -314,6 +603,40 @@ def load_car_configuration(
         energy_settings=json.loads(row["energy_settings_json"]),
         source=row["source"],
         notes=row["notes"],
+    )
+
+
+def load_experiment_summary(connection: sqlite3.Connection, experiment_id: str) -> ExperimentSummary:
+    if not isinstance(experiment_id, str) or not experiment_id.strip():
+        raise ValueError("Experiment identifier must be nonempty.")
+    connection.execute("SAVEPOINT load_experiment_summary")
+    try:
+        row = connection.execute(
+            "SELECT * FROM experiments WHERE experiment_id = ?", (experiment_id,)
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"Experiment not found: {experiment_id}")
+        try:
+            parameters = json.loads(row["changed_parameters_json"])
+            _json_object(parameters, "Experiment changed parameters")
+        except (ValueError, TypeError) as error:
+            raise ValueError("Experiment changed parameters are invalid.") from error
+        race_ids = tuple(
+            item["race_id"]
+            for item in connection.execute(
+                "SELECT race_id FROM races WHERE experiment_id = ? ORDER BY race_id", (experiment_id,)
+            )
+        )
+    except BaseException:
+        connection.execute("ROLLBACK TO SAVEPOINT load_experiment_summary")
+        connection.execute("RELEASE SAVEPOINT load_experiment_summary")
+        raise
+    connection.execute("RELEASE SAVEPOINT load_experiment_summary")
+    return ExperimentSummary(
+        experiment_id=row["experiment_id"], created_at=row["created_at"],
+        baseline_configuration_id=row["baseline_configuration_id"], changed_parameters=parameters,
+        policy_version_id=row["policy_version_id"], status=row["status"], rationale=row["rationale"],
+        race_ids=race_ids,
     )
 
 

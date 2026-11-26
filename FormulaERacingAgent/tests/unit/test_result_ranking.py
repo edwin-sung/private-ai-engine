@@ -85,3 +85,25 @@ def test_policy_filter_selects_only_that_policys_recorded_races(database):
     database.commit()
     result = rank_recorded_races(database, policy_version_id="policy-1")
     assert [race.race_id for race in result.ranked] == ["policy-race"]
+
+
+def test_experiment_filter_limits_ranking_and_preserves_exclusions(database):
+    database.execute(
+        """INSERT INTO experiments VALUES
+           ('experiment', '2026-11-26', 'config-1', '{}', NULL, 'planned', 'compare')"""
+    )
+    insert_race(database, "included", distance=900)
+    insert_race(database, "hit", reason="ended_after_hit", hits=1)
+    insert_race(database, "unrelated", distance=1480, config="config-2", target=1500)
+    database.executemany(
+        "UPDATE races SET experiment_id = 'experiment' WHERE race_id = ?",
+        [("included",), ("hit",)],
+    )
+    database.commit()
+    result = rank_recorded_races(database, experiment_id="experiment")
+    assert [race.race_id for race in result.ranked] == ["included"]
+    assert [race.race_id for race in result.excluded] == ["hit"]
+    assert rank_recorded_races(database, experiment_id="experiment", configuration_id="config-2").ranked == ()
+    assert rank_recorded_races(database, experiment_id="missing").ranked == ()
+    with pytest.raises(ValueError, match="filters"):
+        rank_recorded_races(database, experiment_id="")

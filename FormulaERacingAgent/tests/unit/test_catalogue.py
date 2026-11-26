@@ -1,8 +1,21 @@
+import pytest
+
 from formula_e_agent.perception.game_state import (
     GameScreen,
     catalogue_from_visible_text,
     detect_screen,
     observe_visible_page,
+    unobserved_guide_mechanics,
+)
+
+
+STRIP_GUIDE = (
+    "Recharge stripsDrive over surge strips to recharge. Hit them in a row to build a chain that boosts each charge."
+    "Surge stripOnly collected on the ground. Jumping over one counts as a miss and breaks the chain."
+)
+TOW_GUIDE = (
+    "SlipstreamFollow a car in your lane to catch a tow and use less charge at speed. DRAFTING shows while it works."
+    "SlipstreamGet your nose onto the blue strip behind the car. In the last car length behind it there is no tow."
 )
 
 
@@ -43,6 +56,8 @@ class FakePage:
         return "Formula E"
 
     def locator(self, selector):
+        if selector == ".fc-guide-screen":
+            return FakeGuides([])
         assert selector == "body"
         return FakeLocator(
             "Garage\nPower delivery\nBalanced\nEndurance\n"
@@ -135,6 +150,8 @@ def test_catalogue_does_not_infer_controls_from_partial_guide_text():
 def test_guide_scoring_rule_is_not_reported_as_route_distance():
     class GuidePage(FakePage):
         def locator(self, selector):
+            if selector != "body":
+                return super().locator(selector)
             assert selector == "body"
             return FakeLocator(
                 "Milan to Cambridge: 1,480 km\n"
@@ -148,6 +165,76 @@ def test_guide_scoring_rule_is_not_reported_as_route_distance():
         "Milan to Cambridge: 1,480 km",
     )
     assert "Furthest run determines leaderboard place" in observation.catalogue.race_rules
+
+
+class FakeGuide:
+    def __init__(self, text, visible=True):
+        self.text = text
+        self.visible = visible
+
+    def is_visible(self):
+        return self.visible
+
+    def inner_text(self, *, timeout=None):
+        assert self.visible
+        return self.text
+
+
+class FakeGuides:
+    def __init__(self, screens):
+        self.screens = screens
+
+    def count(self):
+        return len(self.screens)
+
+    def nth(self, index):
+        return self.screens[index]
+
+
+def test_catalogue_reads_only_visible_recognised_guide_mechanics():
+    class GuidePage(FakePage):
+        def locator(self, selector):
+            if selector == ".fc-guide-screen":
+                return FakeGuides([FakeGuide(STRIP_GUIDE), FakeGuide(TOW_GUIDE, visible=False)])
+            return super().locator(selector)
+
+    rules = observe_visible_page(GuidePage()).catalogue.race_rules
+    assert "Surge strips recharge on the ground; jumping over one breaks the chain" in rules
+    assert "Consecutive surge strips build a chain that boosts charge" in rules
+    assert not any("tow" in rule.lower() for rule in rules)
+    assert unobserved_guide_mechanics(observe_visible_page(GuidePage()).catalogue) == ("slipstream",)
+
+
+def test_catalogue_reads_visible_tow_guide_and_rejects_altered_or_partial_text():
+    class GuidePage(FakePage):
+        def locator(self, selector):
+            if selector == ".fc-guide-screen":
+                return FakeGuides([
+                    FakeGuide(TOW_GUIDE.replace("Slipstream", "Slipstream\n")),
+                    FakeGuide(STRIP_GUIDE.replace("breaks the chain", "keeps the chain")),
+                    FakeGuide("Only collected on the ground."),
+                ])
+            return super().locator(selector)
+
+    rules = observe_visible_page(GuidePage()).catalogue.race_rules
+    assert "A same-lane tow reduces charge use at speed while DRAFTING shows" in rules
+    assert "No tow is available in the last car length behind a car" in rules
+    assert not any("surge" in rule.lower() for rule in rules)
+
+
+def test_visible_guide_read_errors_are_reported():
+    class UnavailableGuide(FakeGuide):
+        def inner_text(self, *, timeout=None):
+            raise RuntimeError("guide unavailable")
+
+    class GuidePage(FakePage):
+        def locator(self, selector):
+            if selector == ".fc-guide-screen":
+                return FakeGuides([UnavailableGuide(STRIP_GUIDE)])
+            return super().locator(selector)
+
+    with pytest.raises(RuntimeError, match="guide unavailable"):
+        observe_visible_page(GuidePage())
 
 
 def test_catalogue_omits_unavailable_and_unrecognised_values():
@@ -250,6 +337,8 @@ def test_result_takes_precedence_over_the_race_start_and_garage_tabs():
 def test_catalogue_reads_route_length_from_the_visible_race_hud():
     class RacePage(FakePage):
         def locator(self, selector):
+            if selector != "body":
+                return super().locator(selector)
             assert selector == "body"
             return FakeLocator(
                 "Race\nGarage\nCHARGE 100% / 298 KW\nVELOCITY\n0 km/h\n"

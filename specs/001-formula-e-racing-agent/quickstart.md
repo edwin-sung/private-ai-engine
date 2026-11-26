@@ -36,6 +36,10 @@ initial environment; those are deferred until the rule-based baseline is measure
 Unit tests use synthetic or explicitly permitted recorded frames and mocked browser/input boundaries. They do
 not open the live game or require AVEVA sign-in.
 
+The read-only catalogue recognizes the observed surge-strip and slipstream guide screens only when visible
+and fully matched. Its `unobserved_guide_mechanics` output names missing or changed screens; this has been
+checked with mocks and an isolated synthetic Edge page, not with the live catalogue command.
+
 The CDP screencast source is currently observation-only and is not exposed by the CLI. Its receipt time and
 optional frame-swap timestamp do not establish capture age; synthetic Edge frames sometimes reported swap
 timestamps ahead of the local wall clock. Do not use these observations to authorize driving. Track geometry
@@ -43,13 +47,30 @@ and viewport scaling must also be verified by the caller.
 
 The partial HUD reader recognizes documented charge/power, velocity, run-time and paired route-distance text formats and visible
 status and pause/result/finish indicators. Missing or conflicting values remain unknown; it does not identify a
-running state. Image-only fallback, route-stop position, result telemetry and live HUD comparison remain outstanding.
-The reader is not exposed by the CLI.
+running state. The offline-tested result reader parses observed verification and telemetry text only from the visible
+result panel; an observed verification message is not proof of association with a recorded race. Image-only fallback,
+route-stop position and live HUD/result comparison remain outstanding. Neither reader is exposed by the CLI.
 
 Setup evaluation, individual measurement and recommendation records can be persisted locally. A verified
 recommendation requires a clean game-verified race for the same configuration, but this alone does not establish
 comparative performance; verification is an explicit caller assertion. Live Garage measurement capture and
 restoration verification are not yet implemented.
+
+The offline experiment selector can record a single-variable proposal and its rationale as a planned experiment,
+checking the stored baseline choices and optional policy reference. This does not verify that the baseline was
+fitted, apply the candidate, start a race, or derive poor-setup classifications from race evidence.
+To view an existing experiment and its linked race identifiers without connecting to the game:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent experiment-summary EXPERIMENT_ID
+.\.venv\Scripts\python.exe -m formula_e_agent link-experiment-race EXPERIMENT_ID RACE_ID
+```
+
+The link command changes only the local database. It requires the race's stored configuration to match the
+snapshotted baseline or its single-variable candidate, and its policy reference to match the experiment.
+It refuses to reassign a race or use a proposal lacking the complete baseline snapshot. Recorded links and
+status do not prove a setup was fitted or that a controlled comparison occurred. Completed and invalid
+experiments cannot be changed through this command.
 No setup changes are made by this storage layer.
 An offline helper enumerates the caller-supplied free-option matrix and reports seen and unseen combinations.
 This coverage does not indicate whether the measurements for any combination are complete.
@@ -79,12 +100,23 @@ To rank existing locally recorded results without connecting to the game:
 ```powershell
 .\.venv\Scripts\python.exe -m formula_e_agent rank-races
 .\.venv\Scripts\python.exe -m formula_e_agent rank-races --configuration CONFIGURATION_ID --policy POLICY_VERSION_ID
+.\.venv\Scripts\python.exe -m formula_e_agent rank-races --experiment EXPERIMENT_ID
 ```
 
-Either filter is optional. The report ranks clean, ended, game-verified races with known start and end times by
+All filters are optional and combine by intersection. The report ranks clean, ended, game-verified races with known start and end times by
 distance then time, lists excluded records and separately reports the fastest full-route finish. No qualifying
 result produces `no_clean_results` and exit code 2. Mixed target distances are rejected; equal targets do not
-establish that game versions, route conditions or other circumstances are comparable.
+establish that game versions, route conditions or other circumstances are comparable. An experiment link does
+not prove that the linked races were controlled or representative.
+
+To compare saved road-feature records from two races, choose an appropriate distance tolerance in game-km:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent compare-layouts RACE_ID_1 RACE_ID_2 --tolerance-km 1
+```
+
+The tolerance is an example, not a calibrated threshold. A match does not establish repeatability; a missing
+record does not prove a feature was absent. The report is not suitable for driving.
 
 To evaluate a fixed, owner-selected set of stored attempts:
 
@@ -113,9 +145,52 @@ An obscured strip was missed in the small recorded sample. All 13 hand-marked ty
 were missed when those clips were resized to 748 by 350 pixels. Other object recognition and driving integration
 remain outstanding.
 
+To score a previously prepared offline sample without opening the game:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent evaluate-perception C:\path\to\moments.json
+```
+
+The UTF-8 JSON file is a nonempty array of moments, for example:
+
+```json
+[
+  {
+    "id": "moment-001",
+    "expected": {"player_lane": 2, "obstacle_lanes": [1, 3], "indicators": ["DRAFTING"]},
+    "observed": {"player_lane": null, "obstacle_lanes": [1], "indicators": ["DRAFTING"]}
+  }
+]
+```
+
+Use unique IDs, lane numbers 1 to 3, unique lane and indicator arrays, and consistent exact indicator text.
+Annotations must be complete; `null` is allowed only for unknown observed components, while an empty array
+means known absence. Every moment counts in the accuracy denominator and is correct only when all three
+components match. The report separately counts misses and false positives for known obstacle-lane and indicator
+sets; these count lane/indicator values, not individual objects. Unknown components do not count as misses or
+false positives. IDs for incorrect and unknown moments are included. Invalid or duplicate data is rejected.
+The sample's 95% threshold result is arithmetic only: the command does not run perception, verify annotations,
+sampling independence or representativeness, establish SC-003, or measure SC-010 update rate or action freshness.
+Do not use the report for driving or put private recordings, credentials or session data in the repository.
+
 The offline avoid-first planner requires explicit lane-clearance, safe-entry, collision and jump evidence, as well
 as measured maneuver times. These inputs are not provided by the experimental detectors; do not connect its
 decisions to game input without independently validated perception, timing and all control safeguards.
+An offline lifecycle applies the caller-supplied guard before planning and latches a stop on denial, unknown
+planning facts, interruption or evaluation error. It is not a continuous monitor and does not send keys or
+verify consent, focus or freshness. An optional offline wrapper records successfully evaluated steps as proposals,
+not delivered actions; ordinary evaluation exceptions are recorded as failures and re-raised. If recording also
+fails, both errors are reported and the lifecycle remains stopped. Decision outcomes can be completed once.
+Do not include credentials, session data or personal information.
+The separate mockable key boundary reports both an input/safety failure and a failed release, keeping an
+uncertain release pending for retry. It is not a continuous monitor and has no live keyboard adapter.
+Unknown frame ages can be recorded as null; they never authorize control. Opening a database with the standard
+older decision schema migrates it transactionally, preserving existing records and schema objects. An unsupported
+custom decision schema fails explicitly and must be inspected before retrying.
+Road-feature records are also available offline, including optional supplied effects and same-race decision links.
+An offline comparison reports unique matches, unmatched records, ambiguous matches and unknown lanes across two
+races using a caller-supplied distance tolerance. It does not infer that a feature was absent, establish comparable
+conditions, infer causation or establish repeatable layouts. It is not connected to perception or control.
 
 ## Inspect an offline track crop
 

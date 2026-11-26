@@ -99,6 +99,16 @@ Controlled comparison of one or more configurations under a known driving policy
 | status | enum | planned, running, completed, invalid |
 | rationale | text | Why the experiment was run or repeated |
 
+Offline single-variable proposals can be stored as planned experiments, including the original and candidate
+values, snapshots of the three setup choices and any retest reason. Their baseline choices and optional policy
+reference are checked against local records. Newly recorded proposals also snapshot all stored baseline
+component and energy settings. An existing race can be linked when its stored configuration matches that
+snapshot or its single-variable candidate, and its policy reference matches. The link fails if the baseline
+has changed, the race is linked elsewhere, the experiment is completed or invalid, or the full snapshot is
+missing; older proposals are not backfilled.
+The offline experiment summary reports race identifiers, but these links do not verify a fitted setup or
+establish that a controlled comparison took place.
+
 ### Race
 
 One run in the game, from its start to the result screen or interruption.
@@ -159,7 +169,7 @@ One control decision and its observed outcome.
 | decision_id | identifier | Primary key |
 | race_id | identifier | References `Race` |
 | observed_at | timestamp | Required; ordered within race |
-| frame_age_ms | number | Non-negative age of the frame the decision used; no game input is sent from a frame 100 ms old or older |
+| frame_age_ms | number, nullable | Non-negative age of the frame the decision used, or null when unknown; no game input is sent from an unknown frame age or a frame 100 ms old or older |
 | state | structured data | Player lane, nearby cars, obstacles, slipstream trails and surge strips, HUD readings and confidence |
 | tactic | enum | avoid, ride_trail, wait_for_strip, late_lane_change, jump_lane_change, tow_lane_change, abandon_after_hit, none |
 | action | structured data | Lane up, lane down, jump, no-op, or "Restart run" when the abandon rule allows it |
@@ -168,6 +178,15 @@ One control decision and its observed outcome.
 | reward | number, nullable | Learning signal, if used |
 | latency_ms | number, nullable | Non-negative decision/control latency |
 | evidence_ref | path, nullable | Optional locally stored frame; exclude tokens and personal data |
+
+The offline repository saves decision timestamps in UTC and returns records in chronological order. A previously
+unknown outcome can be completed once; invalid or non-finite numeric and JSON values are rejected. Saving a record
+does not validate frame freshness, authorize input or connect it to a driving loop. Do not include credentials,
+session data or personal information in structured data or evidence references. Standard older databases with a
+required frame age are migrated transactionally; unsupported custom table definitions fail explicitly instead of
+being rewritten. Offline lifecycle records label their actions as proposals, not delivered inputs. Ordinary
+evaluation exceptions are stored as failed evaluations with their error type and message, then re-raised; they
+are not delivered actions. If the failure cannot be recorded, both errors are reported.
 
 ### RoadFeatureObservation
 
@@ -188,6 +207,15 @@ different races are compared by route distance and lane to test whether layouts 
 | energy_effect | number, nullable | Measured, not assumed |
 | time_effect | number, nullable | Measured, not assumed |
 | evidence_ref | path, nullable | Optional local frame or segment evidence |
+
+Offline storage checks finite effects, non-negative route and interval distances, valid lane and strip-only
+coverage. Interval objects may contain `start` and `end`, with unknown endpoints represented by null or omission.
+An associated decision must belong to the same race. Saving measurements does not establish causation or layout
+repeatability; the repository does not produce layout predictions. Database triggers prevent new cross-race links
+and reparenting linked records. Existing invalid links are preserved and reported on read.
+An offline comparison reports unique kind/lane/distance matches, ambiguous or unmatched records and unknown
+lanes using an explicit distance tolerance. Matching records do not prove repeatability; an unmatched record
+does not prove a feature was absent.
 
 ### PolicyVersion
 

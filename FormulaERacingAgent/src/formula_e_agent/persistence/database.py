@@ -290,7 +290,7 @@ CREATE TABLE IF NOT EXISTS driving_decisions (
     decision_id TEXT PRIMARY KEY,
     race_id TEXT NOT NULL REFERENCES races(race_id),
     observed_at TEXT NOT NULL,
-    frame_age_ms REAL NOT NULL CHECK (frame_age_ms >= 0),
+    frame_age_ms REAL CHECK (frame_age_ms IS NULL OR frame_age_ms >= 0),
     state_json TEXT NOT NULL,
     tactic TEXT NOT NULL CHECK (
         tactic IN (
@@ -328,6 +328,36 @@ CREATE TABLE IF NOT EXISTS road_feature_observations (
     evidence_ref TEXT
 );
 
+CREATE TRIGGER IF NOT EXISTS road_feature_decision_race_insert
+BEFORE INSERT ON road_feature_observations
+WHEN NEW.decision_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM driving_decisions
+    WHERE decision_id = NEW.decision_id AND race_id = NEW.race_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'road feature and decision must belong to the same race');
+END;
+
+CREATE TRIGGER IF NOT EXISTS road_feature_decision_race_update
+BEFORE UPDATE OF race_id, decision_id ON road_feature_observations
+WHEN NEW.decision_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM driving_decisions
+    WHERE decision_id = NEW.decision_id AND race_id = NEW.race_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'road feature and decision must belong to the same race');
+END;
+
+CREATE TRIGGER IF NOT EXISTS driving_decision_feature_race_update
+BEFORE UPDATE OF race_id ON driving_decisions
+WHEN EXISTS (
+    SELECT 1 FROM road_feature_observations
+    WHERE decision_id = NEW.decision_id AND race_id != NEW.race_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'road feature and decision must belong to the same race');
+END;
+
 CREATE INDEX IF NOT EXISTS ix_races_configuration_id
     ON races(configuration_id);
 CREATE INDEX IF NOT EXISTS ix_decisions_race_observed
@@ -354,10 +384,86 @@ def _timestamp_at_or_after(value: str, earlier: str) -> int:
         return 0
 
 
+def _migrate_decision_frame_age(connection: sqlite3.Connection) -> None:
+    columns = connection.execute("PRAGMA table_xinfo(driving_decisions)").fetchall()
+    age = next((row for row in columns if row[1] == "frame_age_ms"), None)
+    if age is None:
+        raise RuntimeError("The driving_decisions table has no frame_age_ms column.")
+    if not age[3]:
+        return
+    expected = (
+        "decision_id", "race_id", "observed_at", "frame_age_ms", "state_json", "tactic",
+        "action_json", "rationale", "outcome_json", "reward", "latency_ms", "evidence_ref",
+    )
+    if tuple(row[1] for row in columns) != expected or any(row[6] != 0 for row in columns):
+        raise RuntimeError("Unsupported driving_decisions schema; cannot migrate frame age safely.")
+    table = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'driving_decisions'"
+    ).fetchone()
+    old_column = "frame_age_ms REAL NOT NULL CHECK (frame_age_ms >= 0)"
+    new_column = "frame_age_ms REAL CHECK (frame_age_ms IS NULL OR frame_age_ms >= 0)"
+    prefix = "CREATE TABLE driving_decisions"
+    if (
+        table is None or not isinstance(table[0], str) or not table[0].startswith(prefix)
+        or table[0].count(old_column) != 1 or "WITHOUT ROWID" in table[0].upper()
+    ):
+        raise RuntimeError("Unsupported driving_decisions schema; cannot migrate frame age safely.")
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = '_driving_decisions_age_migration'"
+    ).fetchone() is not None:
+        raise RuntimeError("A driving-decision migration table already exists; inspect it before retrying.")
+    if connection.execute(
+        "SELECT 1 FROM sqlite_temp_master WHERE tbl_name = 'driving_decisions'"
+    ).fetchone() is not None:
+        raise RuntimeError("Temporary driving-decision schema objects prevent safe migration.")
+
+    updated_schema = table[0].replace(old_column, new_column, 1)
+    temporary_schema = updated_schema.replace(
+        prefix, 'CREATE TABLE "_driving_decisions_age_migration"', 1
+    )
+    names = ", ".join(f'"{name}"' for name in expected)
+    foreign_keys = connection.execute("PRAGMA foreign_keys").fetchone()[0]
+    connection.execute("PRAGMA foreign_keys = OFF")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        previous_violations = {tuple(row) for row in connection.execute("PRAGMA foreign_key_check")}
+        dependent_sql = [
+            row[0] for row in connection.execute(
+                """SELECT sql FROM sqlite_master
+                   WHERE tbl_name = 'driving_decisions' AND type IN ('index', 'trigger')
+                     AND sql IS NOT NULL ORDER BY type, name"""
+            )
+        ]
+        connection.execute(temporary_schema)
+        connection.execute(
+            f'INSERT INTO "_driving_decisions_age_migration" (rowid, {names}) '
+            f"SELECT rowid, {names} FROM driving_decisions"
+        )
+        connection.execute("DROP TABLE driving_decisions")
+        connection.execute(updated_schema)
+        connection.execute(
+            f"INSERT INTO driving_decisions (rowid, {names}) "
+            f'SELECT rowid, {names} FROM "_driving_decisions_age_migration"'
+        )
+        connection.execute('DROP TABLE "_driving_decisions_age_migration"')
+        for statement in dependent_sql:
+            connection.execute(statement)
+        if {tuple(row) for row in connection.execute("PRAGMA foreign_key_check")} != previous_violations:
+            raise sqlite3.IntegrityError("Decision migration changed foreign-key integrity.")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        if foreign_keys:
+            connection.execute("PRAGMA foreign_keys = ON")
+
+
 def initialize_database(connection: sqlite3.Connection) -> None:
     connection.create_function("consent_timestamp_at_or_after", 2, _timestamp_at_or_after)
     connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript(_SCHEMA)
+    _migrate_decision_frame_age(connection)
     measurement_columns = {
         row[1] for row in connection.execute("PRAGMA table_info(setup_measurements)")
     }
@@ -376,6 +482,10 @@ def open_database(path: str | PathLike[str]) -> sqlite3.Connection:
     if database_path != ":memory:":
         Path(database_path).parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(database_path)
-    connection.row_factory = sqlite3.Row
-    initialize_database(connection)
+    try:
+        connection.row_factory = sqlite3.Row
+        initialize_database(connection)
+    except BaseException:
+        connection.close()
+        raise
     return connection

@@ -63,7 +63,10 @@ with known visible data; unavailable or hidden values must not become fabricated
 **Partial T009-T010**: Offline tests and implementation now cover known navigation labels, combining
 owner-selected screen snapshots, categories with no recognized facts, selected guide control and goal text,
 the route length from the visible race HUD and recognized displayed Setup selections. Missing Setup selections
-are reported explicitly; displayed selections are not assumed to be fitted. The observed pre-run screen takes precedence over the Garage
+are reported explicitly; displayed selections are not assumed to be fitted. The visible guide reader also
+recognizes the previously observed surge-strip and slipstream screens and reports unobserved mechanics; hidden,
+changed or incomplete guide screens do not supply those facts. Mocks and an isolated synthetic Edge page cover
+visibility, but live catalogue output has not been compared. The observed pre-run screen takes precedence over the Garage
 navigation label; running-state recognition remains incomplete and must not be used to enable driving.
 Component levels, full option descriptions and complete scoring details remain missing; live catalogue coverage
 needs confirmation before the tasks can be completed. A supervised read-only inspection covered Garage
@@ -125,7 +128,15 @@ established. No live adapter or CLI is connected, and persistence and real Garag
 
 **Partial T015/T020**: An offline selector enumerates one-dimension changes from caller-supplied free options and
 skips caller-identified poor combinations unless a nonempty retest reason is supplied. Poor classifications are
-not yet derived from verified race evidence, and proposals and reasons are not persisted as experiments.
+not yet derived from verified race evidence. A selected proposal and its rationale can be persisted as a planned
+experiment after checking its values against the stored baseline and validating an optional policy reference.
+An offline command links existing race records only when their stored configuration matches the snapshotted
+baseline or single-variable candidate and their policy references match; older proposals lacking the full
+configuration snapshot are rejected. This does not establish that the setup was fitted, apply a setup or run
+an experiment. The offline `experiment-summary` command reports existing race links; links alone do not prove
+a controlled comparison. Candidate configuration creation and poor classification from race evidence remain open.
+The offline clean-result ranking can be restricted to linked races using an experiment filter; excluded races
+remain visible and an experiment link is not proof of comparable conditions.
 
 **Checkpoint**: All setup and experiment behavior is verified offline; actual setup changes and real runs remain
 separately gated. The recommendation is not a verified race prediction.
@@ -160,9 +171,11 @@ remain open; the stream must not be used to authorize driving.
 
 **Partial T022/T026**: Offline tests and a synthetic Edge page cover observed charge/power, velocity and run-time
 text formats, visible status indicators, and pause/result/finish overlays. The observed paired distance/route-total
-text format is also parsed offline; conflicting pairs remain unknown. Conflicting or unavailable readings
-remain unknown, and an unrecognized screen is never classified as running. Live HUD comparison, route position,
-result telemetry, image-only fallback and the remaining screen tests are not implemented or verified.
+text format is also parsed offline; conflicting pairs remain unknown. The result reader parses the observed
+verification and telemetry formats from the visible result panel; duplicates, malformed values and conflicting
+verification remain unknown. It does not bind results to a race. Conflicting or unavailable readings remain
+unknown, and an unrecognized screen is never classified as running. Live HUD/result comparison, route position,
+image-only fallback and the remaining screen tests are not implemented or verified.
 
 **Partial T023/T028**: Offline tests cover associating caller-supplied detections by kind, lane and bounded
 displacement, reporting ambiguous matches as unknown, and estimating horizontal motion and time to the player's
@@ -179,10 +192,19 @@ strips matched, one obscured strip was missed, and four no-strip/hint frames pro
 sizes. Seven hand-marked striped barriers in eight selected calibration clips matched with no extra candidates
 at both sizes. For tyre stacks, 13 hand-marked examples in six selected calibration clips matched at original
 size, with no extra candidates, but all 13 were missed when resized to 748 by 350 pixels. These are not
-independent accuracy measurements. Complete tyre-stack and barrier recognition, player, lanes,
+independent accuracy measurements. In a follow-up check of six marked examples in three of those clips,
+resizing removed interior highlights from surviving dark contours and fragmented other contours. Loosening the
+detector without independent false-positive evidence would not establish safe recognition. Complete tyre-stack and barrier recognition, player, lanes,
 other objects, trails and hints remain unimplemented, and the detectors are not connected to driving. The `inspect-frame` CLI command runs the
 experimental detectors on an owner-selected local track crop without opening the game or database; it reports
 the unknown capture age, unimplemented observations and an explicit safety warning.
+
+**Partial T029**: `evaluate-perception` scores supplied complete-moment annotations against supplied
+observations; unknown components count in the denominator, and obstacle-lane and indicator misses and false
+positives are reported separately for known components. A 95% sample score is not proof of SC-003: the command
+does not run perception or verify annotation provenance, independence or representative sampling. Player-lane
+recognition and independent annotated measurements are still missing. SC-010 perception throughput during a
+run and per-action freshness remain unmeasured.
 
 **Checkpoint**: Perception is validated offline; unmeasured accuracy or throughput is reported as unverified, not
 inferred from screencast frame rate.
@@ -241,9 +263,22 @@ known absent. These are synthetic inputs: the current detectors cannot establish
 durations are verified, and the planner is not connected to input or the game.
 
 **Partial T032/T038**: A mockable key boundary maps lane/jump actions to Up/Down/Space, checks the supplied
-guard on each request, releases held keys when a check fails and retries uncertain releases. It has no live
+guard on each request, releases held keys when a check fails and retries uncertain releases. When an input or
+safety failure and its cleanup both fail, both errors are reported without discarding the pending release.
+It has no live
 keyboard adapter or automatic focus/consent monitoring; callers must actively refresh it, so it cannot satisfy
 immediate stop requirements or authorize driving.
+
+**Partial T034/T040**: A deterministic offline lifecycle applies the supplied safety context before the planner
+and latches a stop after denial, an uncertain plan, interruption or an evaluation error. Integration tests cover
+the independent guard gates and no resumption within that lifecycle. It does not send keys, refresh observations,
+monitor focus or consent, classify terminal races, or restart the game. An optional offline wrapper records each
+successfully evaluated step as a proposal and ordinary evaluation exceptions as failed evaluations, re-raising
+the original exception. It latches a stop on recording failure and reports both errors if evaluation and
+recording fail. The repository can complete a decision outcome once, with finite numeric validation, UTC timestamps
+and transaction-safe writes. These records are not connected to live input.
+Unknown frame ages can be stored without substituting a value; they continue to deny driving. Existing standard
+databases are migrated transactionally while preserving decision rows, links, indexes and triggers.
 
 ## Phase 7: User Story 5 - Learn from recorded runs (P5)
 
@@ -291,6 +326,13 @@ distance-first ranking while excluding hit, incomplete and unverified results fr
 **Partial T054**: The offline `rank-races` command reports recorded clean verified results and exclusions, with a
 separate fastest full-route finish. It does not report tactic evidence, leaderboard snapshots or policy trends.
 Comparisons reject mixed target distances; matching targets alone do not prove comparable race conditions.
+
+**Partial T051**: Road-feature observations and optional measured effects can be saved and read locally, with
+finite-value validation and same-race validation for linked decisions. The offline `compare-layouts` command reports
+unique kind/lane/distance matches, ambiguous or unmatched records and unknown lanes using a caller-supplied
+tolerance. Missing observations do not establish feature absence, and equal race targets do not establish
+comparable conditions. This does not establish causation or repeatability, produce predictions or connect
+observations to perception or driving.
 
 ## Phase 9: Polish and validation
 

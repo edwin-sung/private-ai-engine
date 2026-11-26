@@ -24,22 +24,21 @@ class GuardedInput:
         self._release_uncertain = False
 
     def refresh(self) -> SafetyDecision:
-        checked = False
         try:
             decision = assess_run_safety(self._read_safety())
-            checked = True
-        finally:
-            if not checked:
-                self.release_all()
+        except BaseException as error:
+            self._release_after_failure(error)
+            raise
         if not decision.allowed:
             self.release_all()
         return decision
 
     def hold(self, action: Literal["lane_up", "lane_down", "jump"]) -> SafetyDecision:
         keys = {"lane_up": "Up", "lane_down": "Down", "jump": "Space"}
-        if action not in keys:
-            self.release_all()
-            raise ValueError("Unsupported driving action.")
+        if not isinstance(action, str) or action not in keys:
+            error = ValueError("Unsupported driving action.")
+            self._release_after_failure(error)
+            raise error
         if self._release_uncertain:
             self.release_all()
         decision = self.refresh()
@@ -54,14 +53,20 @@ class GuardedInput:
             if not decision.allowed:
                 return decision
         self._held.add(key)
-        sent = False
         try:
             self._keyboard.down(key)
-            sent = True
-        finally:
-            if not sent:
-                self.release_all()
+        except BaseException as error:
+            self._release_after_failure(error)
+            raise
         return decision
+
+    def _release_after_failure(self, error: BaseException) -> None:
+        try:
+            self.release_all()
+        except BaseException as release_error:
+            raise BaseExceptionGroup(
+                "Input operation and key release both failed.", [error, release_error]
+            ) from None
 
     def release_all(self) -> None:
         released = False

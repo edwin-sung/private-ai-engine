@@ -42,7 +42,22 @@ retried. Persisted records are audit evidence, not reusable grants. The database
 connections initialized with the package's database helper. No real confirmation UI, focus-loss integration or
 automatic key release is connected yet.
 An isolated mocked input boundary checks supplied safety state and releases tracked keys on failed checks; it
-does not monitor focus or consent automatically and has no live keyboard adapter.
+reports both the original failure and any release failure, retaining uncertain releases for retry. It does not
+monitor focus or consent automatically and has no live keyboard adapter.
+An offline lifecycle applies the guard before the avoid-first planner and permanently stops that simulated run
+after a denied check, unknown forecast, interruption or evaluation error. It only returns proposed decisions;
+it has no keyboard, game connection, continuous monitor or real consent integration.
+An optional offline wrapper records successfully evaluated lifecycle steps as **proposals**, not delivered
+actions. It records ordinary evaluation exceptions as failed evaluations and re-raises them; if recording also
+fails, both errors are reported. A recording failure stops that lifecycle.
+Decision outcomes can be completed once. This is not a live driving loop. Unknown frame ages remain unknown
+in stored records and never authorize input. Do not put credentials, session data or personal information in
+decision records.
+Road-feature observations and supplied measurements can also be saved locally and linked to a decision from
+the same race. Storage does not establish that a feature caused an effect or that a route layout repeats;
+the offline `compare-layouts` command identifies unique kind/lane/distance matches and reports ambiguity using a caller-supplied
+tolerance. Missing observations do not mean a feature was absent, and matching route lengths do not prove
+comparable conditions. Layout prediction and driving integration remain unimplemented.
 
 Local storage supports setup-evaluation records, individual fitted/candidate measurements and recommendation
 records. A recorded verified recommendation must reference a clean game-verified race using the same setup;
@@ -56,14 +71,21 @@ been tested on mocked data and a synthetic Edge page, not against the live Garag
 An injected setup-evaluation workflow has mocked tests for approval, restoration and cancellation, but has no
 live Garage adapter. Preview mode must not be used until its read-only behavior is independently verified.
 An offline selector proposes one-variable setup changes and accepts explicit reasons to retest combinations the
-caller identifies as poor. It does not establish those classifications from race evidence.
+caller identifies as poor. A proposal can be recorded as a planned experiment after checking its values against
+the stored baseline setup, with its rationale and optional policy reference. This does not verify the baseline
+was fitted, apply the candidate, start a race, or derive poor classifications from race evidence. The offline
+`link-experiment-race` command associates existing race records only when their stored configuration and policy
+match the experiment snapshot; older proposals without that snapshot cannot be linked this way. The
+`experiment-summary` command reports the stored experiment and linked race identifiers. These links do not prove
+the configuration was fitted or the race conditions were controlled.
 The offline `compare-setups` CLI compares saved observations on three controlled tests, excluding unknown or
 unfitted development previews and configurations without matching known development levels. Its Pareto frontier
 is provisional and does not predict race performance or account for all driving trade-offs.
 
 The offline `rank-races` command reports stored clean verified races by distance, then time, and separately
 identifies the fastest verified full-route finish. It reports excluded records and rejects mixed route targets.
-Matching targets alone do not prove that conditions are comparable; no race results are invented.
+It can filter by experiment, configuration and policy; matching targets and experiment links do not prove that
+conditions are comparable. No race results are invented.
 The offline `evaluate-policy` command evaluates an explicitly supplied set of attempt IDs for one policy and
 configuration. Every known started attempt contributes to the denominator, even after a hit or interruption;
 unknown start times leave the rate unknown. It neither selects a representative set nor establishes learning.
@@ -74,8 +96,10 @@ references can also be stored and reloaded locally; learning is not implemented.
 
 An offline-tested HUD reader recognizes the documented charge/power, velocity, run-time and paired route-distance
 formats, visible status indicators and pause/result/finish overlays. It does not infer a running state from HUD values. Live
-comparison, route-stop position, result telemetry and image-only fallback are not yet implemented or verified; the
-reader is not connected to the CLI or driving loop.
+comparison, route-stop position and image-only fallback are not yet implemented or verified. A separate offline-tested
+reader parses the observed result panel's verification message and telemetry only while the panel is visible; missing
+or ambiguous values stay unknown. A verification message is not proof that the result belongs to a recorded race.
+Neither reader is connected to the CLI or driving loop.
 
 An isolated avoid-first planner has synthetic tests for lane, collision and jump forecasts. It cannot infer safe
 lanes from missing detections and is not connected to the game or keyboard; its required safety evidence and
@@ -96,6 +120,9 @@ measurements, and broader accuracy remains unmeasured.
 Use the offline `inspect-frame` command described in the
 [developer quickstart](../specs/001-formula-e-racing-agent/quickstart.md) to inspect a local track crop without
 connecting to the game.
+The offline `evaluate-perception` command scores caller-supplied annotated moments and observations, including
+unknowns, lane misses and false positives. It does not run the detectors or verify sample provenance and does
+not establish SC-003 or measure SC-010; see the quickstart for the input format.
 
 The live game was probed read-only on 26 Nov 2026: its rules, on-screen readings, frame-capture rates and
 leaderboard, plus one run driven by the owner. The [research notes](../specs/001-formula-e-racing-agent/research.md)
@@ -249,6 +276,9 @@ previous output. This saves a new combined catalogue without changing the prior 
 The output lists categories with no recognized facts under `unobserved_categories`; an empty list does not mean
 that a category is complete. The catalogue recognizes selected navigation labels, route facts including the race
 HUD's route length, and the guide's lane/jump mappings and distance-first goal when matching text is visible.
+It also recognizes the observed surge-strip and slipstream guide screens only when those screens are visible
+and their complete text matches; missing or changed screens are listed in `unobserved_guide_mechanics`. This
+coverage is tested with mocks and an isolated synthetic Edge page, not yet against the live catalogue command.
 On the Setup screen it records recognized displayed selections, not every collapsed dropdown option, and lists
 categories not recorded in `unobserved_setup_categories`. A displayed selection may be an unsaved candidate,
 not the fitted setup. Combined facts may be historical and do not establish the current configuration.

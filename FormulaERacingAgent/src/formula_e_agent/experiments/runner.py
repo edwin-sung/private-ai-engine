@@ -9,17 +9,22 @@ import json
 import math
 import re
 import sqlite3
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
+from formula_e_agent.control.run_guard import RunSafetyContext, assess_run_safety
 from formula_e_agent.persistence.repository import (
+    DrivingDecision,
     PolicyEvaluationSnapshot,
     SetupMeasurement,
     insert_policy_evaluation_snapshot,
     load_car_configuration,
+    load_experiment_summary,
     load_setup_evaluation,
+    save_driving_decision,
     save_setup_measurements,
 )
+from formula_e_agent.strategy.planner import PlannerDecision, PlannerObservation, plan_avoidance
 
 
 ACCELERATION_TEST = "0-180 km/h"
@@ -103,6 +108,116 @@ class SetupRestorationError(RuntimeError):
     pass
 
 
+class OfflineDrivingLifecycle:
+    """Evaluate supplied facts only; this class cannot send input or monitor the game."""
+
+    def __init__(
+        self, *, horizon_seconds: float, lane_change_seconds: float,
+        jump_response_seconds: float, safety_margin_seconds: float,
+    ) -> None:
+        self._horizon_seconds = horizon_seconds
+        self._lane_change_seconds = lane_change_seconds
+        self._jump_response_seconds = jump_response_seconds
+        self._safety_margin_seconds = safety_margin_seconds
+        self._stopped: PlannerDecision | None = None
+
+    def step(
+        self, safety: RunSafetyContext, observation: PlannerObservation
+    ) -> PlannerDecision:
+        if self._stopped is not None:
+            return self._stopped
+        try:
+            gate = assess_run_safety(safety)
+            if not gate.allowed:
+                decision = PlannerDecision("stop", gate.reason)
+            else:
+                decision = plan_avoidance(
+                    observation,
+                    horizon_seconds=self._horizon_seconds,
+                    lane_change_seconds=self._lane_change_seconds,
+                    jump_response_seconds=self._jump_response_seconds,
+                    safety_margin_seconds=self._safety_margin_seconds,
+                )
+            if decision.action == "stop":
+                self._stopped = decision
+            return decision
+        except BaseException:
+            self._stopped = PlannerDecision("stop", "offline evaluation failed")
+            raise
+
+    def interrupt(self, reason: str) -> None:
+        if not isinstance(reason, str) or not reason.strip():
+            if self._stopped is None:
+                self._stopped = PlannerDecision("stop", "invalid interruption reason")
+            raise ValueError("An interruption reason is required.")
+        if self._stopped is None:
+            self._stopped = PlannerDecision("stop", reason)
+
+
+@dataclass(frozen=True)
+class RecordedOfflineStep:
+    decision_id: str
+    decision: PlannerDecision
+
+
+def _audit_value(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"invalid_nonfinite_number": str(value)}
+    if isinstance(value, dict):
+        return {key: _audit_value(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_audit_value(item) for item in value]
+    return value
+
+
+def record_offline_step(
+    connection: sqlite3.Connection,
+    race_id: str,
+    lifecycle: OfflineDrivingLifecycle,
+    safety: RunSafetyContext,
+    observation: PlannerObservation,
+) -> RecordedOfflineStep:
+    """Persist a dry-run proposal, not a delivered keyboard action."""
+    identifier = str(uuid4())
+
+    def persist(decision: PlannerDecision, *, error: Exception | None = None) -> None:
+        age = safety.frame_age_ms
+        valid_age = (
+            age is not None and not isinstance(age, bool) and isinstance(age, (int, float))
+            and math.isfinite(age) and age >= 0
+        )
+        save_driving_decision(connection, DrivingDecision(
+            decision_id=identifier, race_id=race_id,
+            observed_at=datetime.now(timezone.utc).isoformat(),
+            frame_age_ms=age if valid_age else None,
+            state=_audit_value({"safety": asdict(safety), "observation": asdict(observation)}),
+            tactic="avoid" if decision.action in ("lane_up", "lane_down", "jump") else "none",
+            action={"kind": decision.action, "status": "evaluation_failed" if error is not None else "proposed"},
+            rationale=decision.reason,
+            outcome=None if error is None else {
+                "error_type": type(error).__name__, "message": str(error),
+            },
+        ))
+
+    try:
+        decision = lifecycle.step(safety, observation)
+    except Exception as error:
+        try:
+            persist(PlannerDecision("stop", "offline evaluation failed"), error=error)
+        except Exception as recording_error:
+            lifecycle.interrupt("offline decision recording failed")
+            raise ExceptionGroup(
+                "Offline evaluation and decision recording both failed.", [error, recording_error]
+            ) from None
+        raise
+    try:
+        persist(decision)
+    except BaseException:
+        lifecycle.interrupt("offline decision recording failed")
+        raise
+    return RecordedOfflineStep(identifier, decision)
+
+
 @dataclass(frozen=True)
 class RankedRace:
     race_id: str
@@ -158,16 +273,18 @@ def rank_recorded_races(
     *,
     configuration_id: str | None = None,
     policy_version_id: str | None = None,
+    experiment_id: str | None = None,
 ) -> RaceRanking:
     """Rank recorded clean verified results, without mixing route targets."""
-    for identifier in (configuration_id, policy_version_id):
+    for identifier in (configuration_id, policy_version_id, experiment_id):
         if identifier is not None and (not isinstance(identifier, str) or not identifier.strip()):
             raise ValueError("Ranking filters must be nonempty identifiers.")
     rows = connection.execute(
         f"""SELECT {_RACE_FIELDS} FROM races
            WHERE (? IS NULL OR configuration_id = ?)
-             AND (? IS NULL OR policy_version_id = ?)""",
-        (configuration_id, configuration_id, policy_version_id, policy_version_id),
+             AND (? IS NULL OR policy_version_id = ?)
+             AND (? IS NULL OR experiment_id = ?)""",
+        (configuration_id, configuration_id, policy_version_id, policy_version_id, experiment_id, experiment_id),
     ).fetchall()
     return _rank_race_rows(rows)
 
@@ -576,6 +693,177 @@ def select_single_variable_experiments(
     )
     skipped = tuple(item.combination for item in candidates if item.combination in poor and item.combination not in reasons)
     return ExperimentSelection(proposed, skipped)
+
+
+def record_experiment_proposal(
+    connection: sqlite3.Connection,
+    *,
+    experiment_id: str,
+    baseline_configuration_id: str,
+    created_at: str,
+    proposal: ExperimentProposal,
+    rationale: str,
+    policy_version_id: str | None = None,
+) -> None:
+    """Record a planned comparison; no setup is fitted and no race is started."""
+    for identifier in (experiment_id, baseline_configuration_id):
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("Experiment and baseline identifiers must be nonempty.")
+    if policy_version_id is not None and (
+        not isinstance(policy_version_id, str) or not policy_version_id.strip()
+    ):
+        raise ValueError("Policy identifier must be nonempty when supplied.")
+    timestamp = _race_timestamp(created_at)
+    if timestamp is None or timestamp.utcoffset() is None:
+        raise ValueError("Experiment creation time must be an ISO timestamp with timezone.")
+    if not isinstance(rationale, str) or not rationale.strip():
+        raise ValueError("Experiment rationale must be nonempty.")
+    if not isinstance(proposal, ExperimentProposal) or not isinstance(proposal.combination, SetupCombination):
+        raise ValueError("Experiment proposal is invalid.")
+    dimensions = ("power_delivery", "aerodynamics", "tyres_and_chassis")
+    if proposal.changed_dimension not in dimensions:
+        raise ValueError("Experiment dimension is invalid.")
+    if any(not isinstance(value, str) or not value.strip() for value in (
+        proposal.original_value, proposal.candidate_value,
+        *(getattr(proposal.combination, field) for field in dimensions),
+    )):
+        raise ValueError("Experiment setup values must be nonempty.")
+    if proposal.retest_reason is not None and (
+        not isinstance(proposal.retest_reason, str) or not proposal.retest_reason.strip()
+    ):
+        raise ValueError("Retest reason must be nonempty when supplied.")
+    connection.execute("SAVEPOINT record_experiment_proposal")
+    try:
+        baseline = load_car_configuration(connection, baseline_configuration_id)
+        original = {
+            "power_delivery": baseline.energy_settings.get("power_delivery"),
+            "aerodynamics": baseline.component_settings.get("aerodynamics"),
+            "tyres_and_chassis": baseline.component_settings.get("tyres_and_chassis"),
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in original.values()):
+            raise ValueError("Baseline configuration does not contain all observed setup choices.")
+        changed = [field for field in dimensions if getattr(proposal.combination, field) != original[field]]
+        if (
+            changed != [proposal.changed_dimension]
+            or proposal.original_value != original[proposal.changed_dimension]
+            or proposal.candidate_value != getattr(proposal.combination, proposal.changed_dimension)
+        ):
+            raise ValueError("Proposal must change exactly its stated baseline dimension and values.")
+        if policy_version_id is not None and connection.execute(
+            "SELECT 1 FROM policy_versions WHERE policy_version_id = ?", (policy_version_id,)
+        ).fetchone() is None:
+            raise LookupError(f"Policy not found: {policy_version_id}")
+        parameters = json.dumps({
+            "dimension": proposal.changed_dimension,
+            "original_value": proposal.original_value,
+            "candidate_value": proposal.candidate_value,
+            "retest_reason": proposal.retest_reason,
+            "baseline_setup": original,
+            "candidate_setup": asdict(proposal.combination),
+            "baseline_configuration": {
+                "component_settings": baseline.component_settings,
+                "energy_settings": baseline.energy_settings,
+            },
+        }, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        connection.execute(
+            """INSERT INTO experiments (
+                   experiment_id, created_at, baseline_configuration_id, changed_parameters_json,
+                   policy_version_id, status, rationale
+               ) VALUES (?, ?, ?, ?, ?, 'planned', ?)""",
+            (
+                experiment_id, timestamp.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+                baseline_configuration_id, parameters, policy_version_id, rationale,
+            ),
+        )
+    except BaseException:
+        connection.execute("ROLLBACK TO SAVEPOINT record_experiment_proposal")
+        connection.execute("RELEASE SAVEPOINT record_experiment_proposal")
+        raise
+    connection.execute("RELEASE SAVEPOINT record_experiment_proposal")
+
+
+def link_recorded_race_to_experiment(
+    connection: sqlite3.Connection, experiment_id: str, race_id: str,
+) -> None:
+    """Link existing records without asserting that their conditions were controlled."""
+    for identifier in (experiment_id, race_id):
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("Experiment and race identifiers must be nonempty.")
+    connection.execute("SAVEPOINT link_experiment_race")
+    try:
+        experiment = load_experiment_summary(connection, experiment_id)
+        if experiment.status not in ("planned", "running"):
+            raise ValueError("Experiment status must be planned or running to link a race.")
+        row = connection.execute(
+            "SELECT configuration_id, policy_version_id, experiment_id FROM races WHERE race_id = ?",
+            (race_id,),
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"Race not found: {race_id}")
+        if row["experiment_id"] is not None and row["experiment_id"] != experiment_id:
+            raise ValueError("Race is already linked to another experiment.")
+        if row["policy_version_id"] != experiment.policy_version_id:
+            raise ValueError("Race and experiment policy references do not match.")
+
+        parameters = experiment.changed_parameters
+        snapshot = parameters.get("baseline_configuration")
+        if not isinstance(snapshot, dict) or set(snapshot) != {"component_settings", "energy_settings"}:
+            raise ValueError("Experiment has no complete baseline configuration snapshot.")
+        components = snapshot["component_settings"]
+        energy = snapshot["energy_settings"]
+        if not isinstance(components, dict) or not isinstance(energy, dict):
+            raise ValueError("Experiment baseline configuration snapshot is invalid.")
+        baseline = load_car_configuration(connection, experiment.baseline_configuration_id)
+        if baseline.component_settings != components or baseline.energy_settings != energy:
+            raise ValueError("Stored baseline configuration differs from the experiment snapshot.")
+        dimension = parameters.get("dimension")
+        original_value = parameters.get("original_value")
+        candidate_value = parameters.get("candidate_value")
+        if (
+            dimension not in ("power_delivery", "aerodynamics", "tyres_and_chassis")
+            or not isinstance(original_value, str) or not original_value.strip()
+            or not isinstance(candidate_value, str) or not candidate_value.strip()
+            or candidate_value == original_value
+        ):
+            raise ValueError("Experiment configuration change is invalid.")
+        original = {
+            "power_delivery": energy.get("power_delivery"),
+            "aerodynamics": components.get("aerodynamics"),
+            "tyres_and_chassis": components.get("tyres_and_chassis"),
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in original.values()):
+            raise ValueError("Experiment baseline setup is incomplete.")
+        if original[dimension] != original_value or parameters.get("baseline_setup") != original:
+            raise ValueError("Experiment baseline setup does not match its change.")
+        candidate = dict(original)
+        candidate[dimension] = candidate_value
+        if parameters.get("candidate_setup") != candidate:
+            raise ValueError("Experiment candidate setup does not match its change.")
+        candidate_components = dict(components)
+        candidate_energy = dict(energy)
+        if dimension == "power_delivery":
+            candidate_energy[dimension] = candidate_value
+        else:
+            candidate_components[dimension] = candidate_value
+        race_configuration = load_car_configuration(connection, row["configuration_id"])
+        if row["configuration_id"] == experiment.baseline_configuration_id:
+            expected_components, expected_energy = components, energy
+        else:
+            expected_components, expected_energy = candidate_components, candidate_energy
+        if (
+            race_configuration.component_settings != expected_components
+            or race_configuration.energy_settings != expected_energy
+        ):
+            raise ValueError("Race configuration does not match the baseline or planned candidate.")
+        connection.execute(
+            "UPDATE races SET experiment_id = ? WHERE race_id = ?",
+            (experiment_id, race_id),
+        )
+    except BaseException:
+        connection.execute("ROLLBACK TO SAVEPOINT link_experiment_race")
+        connection.execute("RELEASE SAVEPOINT link_experiment_race")
+        raise
+    connection.execute("RELEASE SAVEPOINT link_experiment_race")
 
 
 class SetupEvaluationAdapter(Protocol):
