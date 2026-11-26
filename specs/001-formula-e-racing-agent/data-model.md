@@ -66,6 +66,8 @@ One value visibly reported by the controlled-test panel for a candidate or fitte
 | setup_role | enum | fitted, candidate |
 | description | text, nullable | Visible test conditions/description from the page |
 | evidence_ref | path, nullable | Optional local screenshot reference; no auth/session data |
+| raw_text | text, nullable | Original visible measurement text when available |
+| development_preview | boolean, nullable | True for an unfitted development preview, false for fitted development, null when unknown |
 
 ### SetupRecommendation
 
@@ -134,13 +136,19 @@ The owner's explicit, run-scoped authorization for the agent to control the visi
 
 | Field | Type | Rules |
 |-------|------|-------|
-| control_confirmation_id | identifier | Primary key |
+| confirmation_id | identifier | Primary key |
+| run_id | identifier | Unique, bound to this confirmation; must match `race_id` when linked |
 | race_id | identifier, nullable | References `Race`; linked once the confirmed run starts |
-| confirmed_at | timestamp | Required before any game input |
-| released_at | timestamp, nullable | Set when the run ends, owner withdraws consent or foreground/focus is lost |
+| confirmed_at | timestamp | Timezone-aware; required before any game input |
+| released_at | timestamp, nullable | Timezone-aware; not before confirmation; set when the run ends, owner withdraws consent or foreground/focus is lost |
 | window_title | text | Visible game-window identity used for the confirmation; no personal data |
+| window_handle, process_id, executable_path | native identity | Positive handle and process ID, and executable path pinned to this grant |
 | permitted_keys | structured data | Only Up, Down and Space |
 | release_reason | enum, nullable | run_ended, owner_withdrew, foreground_lost, safety_stop |
+
+Consent timestamps written by the repository are normalized to UTC with microsecond precision. Legacy active
+records are normalized when released. Database connections must be initialized by the package to register the
+timestamp comparison used by race-link safeguards. A persisted record is audit evidence, not a reusable grant.
 
 ### DrivingDecision
 
@@ -200,6 +208,24 @@ Named version of a driving policy and its evaluated performance.
 | clean_run_rate | number, nullable | Between 0 and 1; clean runs divided by all started attempts in the evaluation set, including hit-abandoned and invalid attempts |
 | notes | text, nullable | Model/policy description; no model binaries in database |
 
+### PolicyEvaluationSnapshot
+
+Point-in-time result for an explicitly selected attempt set. Saving is opt-in and does not update the policy's
+aggregate fields or imply learning.
+
+| Field | Type | Rules |
+|-------|------|-------|
+| snapshot_id | identifier | Primary key |
+| policy_version_id | identifier | References `PolicyVersion` |
+| configuration_id | identifier | References `CarConfiguration` |
+| created_at | timestamp | Timezone-aware, normalized to UTC |
+| method_version | text | Identifies the evaluation rules used |
+| evaluation | structured data | Selected IDs, denominator, unknown starts, clean count, rate and ranking |
+| attempt_evidence | structured data | Selected race fields used by the evaluation, captured at evaluation time |
+
+Saved evidence remains unchanged if the original race records are later edited. It does not record every race
+condition or make selected attempts representative or comparable.
+
 ## Relationships
 
 - A `CarConfiguration` can be used in many `Experiments` and `Races`.
@@ -244,3 +270,6 @@ Named version of a driving policy and its evaluated performance.
 14. A setup evaluation records the originally fitted configuration and whether it was visibly restored. A candidate is not left fitted unless the owner explicitly approves it.
 15. Agent-driven input requires a separate owner confirmation for that run, in addition to organiser permission and automated-run enablement. Only Up, Down and Space are authorized. The confirmation is linked to the run when it starts and is released when the run ends, is withdrawn, or the game window loses verified Windows foreground status; no input is sent when the grant is absent or released.
 16. The confirmed window must be identified from native Windows foreground state; Playwright page focus/visibility alone is insufficient because CDP focus emulation can report focus while the window is covered.
+17. The current offline setup comparison accepts development evidence under `component_settings.development_levels`
+    as a mapping of the five observed names to non-negative integer levels. It excludes missing, unknown or
+    different levels and measurements with unknown or preview development status; legacy records remain unknown.

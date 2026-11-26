@@ -16,6 +16,8 @@ class HudObservation:
     run_time_seconds: float | None = None
     screen: GameScreen = GameScreen.UNKNOWN
     visible_indicators: tuple[str, ...] | None = None
+    distance_km: float | None = None
+    route_length_km: float | None = None
 
 
 class _Locator(Protocol):
@@ -38,6 +40,9 @@ _CHARGE = re.compile(
     re.IGNORECASE,
 )
 _CHARGE_LABEL = re.compile(r"^CHARGE\b", re.IGNORECASE)
+_ROUTE_DISTANCE = re.compile(rf"^({_NUMBER})\s*km$", re.IGNORECASE)
+_ROUTE_TOTAL = re.compile(rf"^OF\s+({_NUMBER})\s*km$", re.IGNORECASE)
+_ROUTE_TOTAL_LABEL = re.compile(r"^OF\b", re.IGNORECASE)
 _INDICATORS = (
     ".is-surge, .is-draft, .is-downhill, .is-integrity, "
     ".is-armed, .is-coast, .is-finish"
@@ -68,6 +73,30 @@ def _labelled_value(lines: list[str], label: str, unit: str) -> float | None:
     return _consistent(values)
 
 
+def _route_distances(lines: list[str]) -> tuple[float | None, float | None]:
+    labels = {line.casefold() for line in lines}
+    if not {"race", "velocity", "run time"}.issubset(labels) or not any(
+        _CHARGE.fullmatch(line) for line in lines
+    ):
+        return None, None
+    pairs: list[tuple[float, float]] = []
+    for index, line in enumerate(lines):
+        if not _ROUTE_TOTAL_LABEL.match(line):
+            continue
+        total_match = _ROUTE_TOTAL.fullmatch(line)
+        distance_match = _ROUTE_DISTANCE.fullmatch(lines[index - 1]) if index else None
+        if total_match is None or distance_match is None:
+            return None, None
+        total = _number(total_match.group(1))
+        distance = _number(distance_match.group(1))
+        if total is None or total <= 0 or distance is None:
+            return None, None
+        pairs.append((distance, total))
+    if not pairs or any(pair != pairs[0] for pair in pairs):
+        return None, None
+    return pairs[0]
+
+
 def parse_visible_hud(text: str) -> HudObservation:
     """Parse evidenced rendered HUD formats without inferring the running state."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -79,11 +108,14 @@ def parse_visible_hud(text: str) -> HudObservation:
         match = _CHARGE.fullmatch(line)
         charge_values.append(_number(match.group(1), maximum=100) if match else None)
         power_values.append(_number(match.group(2)) if match else None)
+    distance, route_length = _route_distances(lines)
     return HudObservation(
         charge_percent=_consistent(charge_values),
         power_kw=_consistent(power_values),
         velocity_kmh=_labelled_value(lines, "VELOCITY", "km/h"),
         run_time_seconds=_labelled_value(lines, "RUN TIME", "s"),
+        distance_km=distance,
+        route_length_km=route_length,
     )
 
 

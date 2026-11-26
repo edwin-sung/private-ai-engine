@@ -22,7 +22,12 @@ def safe_context(**overrides):
 
 
 def test_run_guard_allows_only_explicitly_enabled_safe_run():
-    decision = assess_run_safety(safe_context())
+    decision = assess_run_safety(
+        safe_context(
+            native_foreground_verified=True, run_consent_active=True,
+            capture_freshness_verified=True,
+        )
+    )
 
     assert decision.allowed
 
@@ -46,10 +51,50 @@ def test_run_guard_allows_only_explicitly_enabled_safe_run():
     ],
 )
 def test_run_guard_fails_closed_for_unsafe_or_unknown_state(overrides):
-    assert not assess_run_safety(safe_context(**overrides)).allowed
+    assert not assess_run_safety(safe_context(
+        native_foreground_verified=True, run_consent_active=True,
+        capture_freshness_verified=True, **overrides
+    )).allowed
 
 
 def test_run_guard_defaults_to_disabled():
     context = RunSafetyContext()
+
+    assert not assess_run_safety(context).allowed
+
+
+def test_run_guard_requires_native_foreground_and_run_scoped_consent_by_default():
+    decision = assess_run_safety(safe_context())
+
+    assert not decision.allowed
+
+
+@pytest.mark.parametrize(("foreground", "consent"), [
+    (False, True), (True, False), (None, True), (True, None), (1, True), (True, 1),
+])
+def test_run_guard_fails_closed_when_foreground_or_consent_is_not_explicit(foreground, consent):
+    context = safe_context(
+        native_foreground_verified=foreground, run_consent_active=consent,
+        capture_freshness_verified=True,
+    )
+
+    assert not assess_run_safety(context).allowed
+
+
+def test_run_guard_allows_safe_state_only_with_both_new_gates():
+    context = safe_context(
+        native_foreground_verified=True, run_consent_active=True,
+        capture_freshness_verified=True,
+    )
+
+    assert assess_run_safety(context).allowed
+
+
+@pytest.mark.parametrize("freshness", [False, None, 1])
+def test_run_guard_rejects_unverified_capture_freshness(freshness):
+    context = safe_context(
+        native_foreground_verified=True, run_consent_active=True,
+        capture_freshness_verified=freshness,
+    )
 
     assert not assess_run_safety(context).allowed

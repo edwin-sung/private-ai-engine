@@ -8,7 +8,15 @@ import pytest
 from formula_e_agent import __main__ as cli
 from formula_e_agent.browser.session import AuthenticationRequiredError
 from formula_e_agent.persistence.database import open_database
-from formula_e_agent.persistence.repository import load_game_catalogue
+from formula_e_agent.persistence.repository import (
+    CarConfiguration,
+    SetupEvaluation,
+    SetupMeasurement,
+    load_game_catalogue,
+    save_car_configuration,
+    save_setup_evaluation,
+    save_setup_measurement,
+)
 
 
 class FakePage:
@@ -38,6 +46,227 @@ class FakePlaywright:
 
     def __exit__(self, exception_type, exception, traceback):
         return False
+
+
+def test_rank_races_reports_saved_clean_results_offline(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "races.sqlite3"
+    connection = open_database(database_path)
+    try:
+        save_car_configuration(connection, CarConfiguration(
+            "config-1", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+        ))
+        connection.executemany(
+            """INSERT INTO races (
+                race_id, configuration_id, target_distance, distance_completed, duration_seconds,
+                status, end_reason, game_verified, hits_taken, started_at, ended_at
+            ) VALUES (?, 'config-1', 1480, ?, ?, 'ended', ?, ?, ?,
+                      '2026-11-26T00:00:00+00:00', '2026-11-26T00:03:00+00:00')""",
+            [
+                ("finish", 1480, 140, "reached_cambridge", 1, 0),
+                ("hit", 1480, 90, "ended_after_hit", 1, 1),
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+
+    assert cli.main(["rank-races", "--configuration", "config-1"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ranking"]["ranked"][0]["race_id"] == "finish"
+    assert result["ranking"]["fastest_full_route"]["race_id"] == "finish"
+    assert result["ranking"]["excluded"][0]["race_id"] == "hit"
+
+
+def test_rank_races_reports_missing_database_without_creating_it(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "missing.sqlite3"
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+    assert cli.main(["rank-races"]) == 2
+    assert "database" in capsys.readouterr().err.lower()
+    assert not path.exists()
+
+
+def test_evaluate_policy_uses_explicit_attempts_and_reports_unknown_rate(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "policy.sqlite3"
+    connection = open_database(database_path)
+    try:
+        save_car_configuration(connection, CarConfiguration(
+            "config", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+        ))
+        connection.execute(
+            """INSERT INTO policy_versions (policy_version_id, version, created_at, method)
+               VALUES ('policy', 'v1', '2026-11-26T00:00:00+00:00', 'rules')"""
+        )
+        connection.execute(
+            """INSERT INTO races (race_id, configuration_id, policy_version_id, target_distance,
+                                  status, started_at)
+               VALUES ('attempt', 'config', 'policy', 1480, 'interrupted', NULL)"""
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+    assert cli.main(["evaluate-policy", "policy", "config", "attempt"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["evaluation"]["attempt_ids"] == ["attempt"]
+    assert result["evaluation"]["unknown_start_attempts"] == 1
+    assert result["evaluation"]["clean_run_rate"] is None
+    assert cli.main(["policy-history", "policy"]) == 0
+    assert json.loads(capsys.readouterr().out)["snapshots"] == []
+    assert cli.main(["evaluate-policy", "policy", "config", "attempt", "--save"]) == 2
+    unknown_snapshot_id = json.loads(capsys.readouterr().out)["snapshot_id"]
+    connection = open_database(database_path)
+    try:
+        connection.execute(
+            "UPDATE races SET started_at = '2026-11-26T00:00:00+00:00' WHERE race_id = 'attempt'"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    assert cli.main(["evaluate-policy", "policy", "config", "attempt"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["evaluation"]["clean_run_rate"] == 0
+    assert result["evaluation"]["started_attempts"] == 1
+    assert cli.main(["policy-history", "policy"]) == 0
+    snapshots = json.loads(capsys.readouterr().out)["snapshots"]
+    assert [item["snapshot_id"] for item in snapshots] == [unknown_snapshot_id]
+    assert snapshots[0]["evaluation"]["clean_run_rate"] is None
+
+    assert cli.main(["evaluate-policy", "policy", "config", "attempt", "--save"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    snapshot_id = result["snapshot_id"]
+    assert snapshot_id
+    assert cli.main(["policy-history", "policy"]) == 0
+    history = json.loads(capsys.readouterr().out)
+    assert [item["policy_version_id"] for item in history["ancestry"]] == ["policy"]
+    saved = next(item for item in history["snapshots"] if item["snapshot_id"] == snapshot_id)
+    assert saved["evaluation"]["clean_run_rate"] == 0
+    assert saved["attempt_evidence"][0]["race_id"] == "attempt"
+    assert "comparable" in history["warning"]
+
+
+def test_policy_history_reports_missing_database_or_policy(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "policy.sqlite3"
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+    assert cli.main(["policy-history", "missing"]) == 2
+    assert "database" in capsys.readouterr().err.lower()
+    assert not path.exists()
+    connection = open_database(path)
+    connection.close()
+    assert cli.main(["policy-history", "missing"]) == 2
+    assert "policy" in capsys.readouterr().err.lower()
+
+
+def test_compare_setups_reports_evidence_and_preview_exclusions_without_game(
+    monkeypatch, capsys, tmp_path
+):
+    database_path = tmp_path / "setups.sqlite3"
+    connection = open_database(database_path)
+    try:
+        save_car_configuration(connection, CarConfiguration(
+            "config-1", "2026-11-26T00:00:00+00:00",
+            {"development_levels": {
+                "Pace": 4, "Range": 4, "Regen": 3, "Slipstream": 2, "Resilience": 1,
+            }},
+            {}, "baseline",
+        ))
+        save_setup_evaluation(connection, SetupEvaluation(
+            "evaluation-1", "2026-11-26T00:00:00+00:00", "config-1",
+            "running", 27, 1, False,
+        ))
+        for label, value, unit, category in (
+            ("0-180 km/h", 4.4, "s", "acceleration"),
+            ("Steady top speed", 353.6, "km/h", "cruise"),
+            ("Clear-air charge use", 997, "J/m", "cruise"),
+        ):
+            save_setup_measurement(connection, SetupMeasurement(
+                label, "evaluation-1", "config-1", "2026-11-26T00:01:00+00:00",
+                label, value, unit, category, "candidate", development_preview=False,
+            ))
+        save_setup_measurement(connection, SetupMeasurement(
+            "preview", "evaluation-1", "config-1", "2026-11-26T00:01:00+00:00",
+            "Steady top speed", 400, "km/h", "cruise", "candidate",
+            development_preview=True,
+        ))
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+
+    def unexpected_playwright():
+        pytest.fail("Offline comparisons must not attach to the game")
+
+    monkeypatch.setattr(cli, "sync_playwright", unexpected_playwright)
+    assert cli.main(["compare-setups", "evaluation-1"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "provisional"
+    assert result["evaluation"]["combinations_expected"] == 27
+    assert result["evaluation"]["combinations_observed"] == 1
+    assert result["comparison"]["frontier"][0]["top_speed_km_h"] == 353.6
+    assert result["comparison"]["ignored"] == [
+        {"measurement_id": "preview", "reason": "unfitted development preview"}
+    ]
+    assert "not" in result["comparison"]["explanation"].lower()
+
+
+def test_compare_setups_reports_missing_database_without_creating_it(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "missing.sqlite3"
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+
+    assert cli.main(["compare-setups", "missing"]) == 2
+    assert "database" in capsys.readouterr().err.lower()
+    assert not path.exists()
+
+
+def test_compare_setups_reports_missing_evaluation_and_empty_measurements(
+    monkeypatch, capsys, tmp_path
+):
+    path = tmp_path / "setups.sqlite3"
+    connection = open_database(path)
+    try:
+        save_car_configuration(connection, CarConfiguration(
+            "config-1", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+        ))
+        save_setup_evaluation(connection, SetupEvaluation(
+            "evaluation-1", "2026-11-26T00:00:00+00:00", "config-1",
+            "running", 27, 0, False,
+        ))
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+
+    assert cli.main(["compare-setups", "missing"]) == 2
+    assert "missing" in capsys.readouterr().err.lower()
+    assert cli.main(["compare-setups", "evaluation-1"]) == 2
+    assert "measurement" in capsys.readouterr().err.lower()
+
+
+def test_compare_setups_reports_incomplete_development_evidence(
+    monkeypatch, capsys, tmp_path
+):
+    path = tmp_path / "setups.sqlite3"
+    connection = open_database(path)
+    try:
+        save_car_configuration(connection, CarConfiguration(
+            "config-1", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+        ))
+        save_setup_evaluation(connection, SetupEvaluation(
+            "evaluation-1", "2026-11-26T00:00:00+00:00", "config-1",
+            "running", 27, 1, False,
+        ))
+        save_setup_measurement(connection, SetupMeasurement(
+            "measurement-1", "evaluation-1", "config-1", "2026-11-26T00:01:00+00:00",
+            "0-180 km/h", 4.4, "s", "acceleration", "candidate", development_preview=False,
+        ))
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: path)
+
+    assert cli.main(["compare-setups", "evaluation-1"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "insufficient_evidence"
+    assert "development" in result["comparison"]["excluded"][0]["reason"]
 
 
 def test_catalogue_command_prints_only_catalogue(monkeypatch, capsys, tmp_path):
@@ -234,12 +463,15 @@ def test_catalogue_saves_selected_setup_and_reports_missing_categories(
 def test_inspect_frame_reports_experimental_candidates_without_browser_or_database(
     monkeypatch, capsys, tmp_path
 ):
-    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    image = np.full((490, 1199, 3), 75, dtype=np.uint8)
     cv2.fillConvexPoly(
         image, np.array([[210, 266], [200, 286], [220, 286]], dtype=np.int32),
         (0, 130, 255),
     )
     cv2.rectangle(image, (800, 412), (864, 422), (90, 160, 50), -1)
+    cv2.ellipse(image, (350, 410), (13, 10), 0, 0, 360, (35, 40, 45), -1)
+    cv2.line(image, (345, 405), (355, 408), (100, 105, 110), 1)
+    cv2.line(image, (346, 411), (356, 414), (100, 105, 110), 1)
     for dx, dy, end in ((0, 0, 15), (10, 4, 15), (20, 9, 10)):
         cv2.fillConvexPoly(
             image,
@@ -271,10 +503,12 @@ def test_inspect_frame_reports_experimental_candidates_without_browser_or_databa
         ("possible_cone", 1),
         ("possible_surge_strip_segment", 3),
         ("possible_barrier", 2),
+        ("possible_tyre_stack", 3),
     ]
     assert output["capture_age_ms"] is None
     assert "other cars" in output["unimplemented_observations"]
     assert "complete barrier recognition" in output["unimplemented_observations"]
+    assert "complete tyre-stack recognition" in output["unimplemented_observations"]
     assert "not" in output["warning"].lower()
 
 

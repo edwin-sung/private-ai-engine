@@ -95,10 +95,37 @@ provisional reasoning, owner approval, restoration on failure, and distance-firs
 - [ ] T020 [US2] Implement single-variable experiment selection, explicit repeat rationale and configuration/race links in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py` and `FormulaERacingAgent/src/formula_e_agent/persistence/repository.py`.
 - [ ] T021 [US2] Expose setup evidence, provisional recommendation and experiment summaries in `FormulaERacingAgent/src/formula_e_agent/__main__.py`, with no fitting without owner approval.
 
-**Partial T016**: Local persistence now stores setup evaluations and individual fitted or candidate measurements,
-including units, descriptions and incomplete/interrupted evaluation status. Focused offline tests cover reopening,
-references, numeric values and immutable original evaluation evidence. Measurement capture, development-preview
-separation, recommendation records and setup-restoration verification are not implemented.
+**Partial T016**: Local persistence stores setup evaluations, individual fitted or candidate measurements and
+recommendation records. It rejects verified recommendations without a clean, game-verified race for the same
+configuration, and protects that evidence from invalidation until the recommendation is downgraded. That check
+does not prove a setup outperformed alternatives: confirmation is an explicit caller-supplied assertion and the
+comparative verified-run evaluation is not implemented. Offline tests cover reopening, references, numeric values,
+preview provenance, migration and immutable original evaluation and recommendation evidence. Setup-restoration verification remains unimplemented.
+
+**Partial T012/T017**: Offline helpers enumerate combinations from caller-supplied free-option labels, report
+observed versus unobserved configurations and parse controlled-test cells for the three observed acceleration,
+top-speed and charge-use labels. A read-only table reader is tested with mocks and an isolated synthetic Edge
+page; it has not been verified against the live game or exposed by the CLI. Recognized cells can be stored
+atomically, while unknown cells are reported to the caller. Tests cover the three-by-three-by-three matrix,
+fitted/candidate and caller-supplied development-preview provenance, units and unknown formats. A seen
+configuration is not proof that its measurements are complete. Preview status is stored but must be supplied
+by the caller. No setup selection or changes are implemented.
+
+**Partial T013/T019/T021**: An offline Pareto comparison and `compare-setups` CLI expose controlled-test
+trade-offs, exclusions and recorded evaluation coverage. They require the original and each compared
+configuration to have matching known fitted development levels, reject preview/unknown development observations,
+and report incomplete or conflicting data. This only ranks the supplied subset on three tests; it does not
+produce a verified race recommendation or measure tow, strip, impact or lane-change effects.
+
+**Partial T014/T018**: An injected, mocked setup-evaluation workflow checks the original and selected candidates,
+requires explicit approval before temporary saved changes, and verifies restoration even after failures or
+cancellation. Unexpected changes outside its expected state stop evaluation without deliberately overwriting
+them. The preview-only mode requires independently verified read-only preview behavior, which is not yet
+established. No live adapter or CLI is connected, and persistence and real Garage restoration remain unverified.
+
+**Partial T015/T020**: An offline selector enumerates one-dimension changes from caller-supplied free options and
+skips caller-identified poor combinations unless a nonempty retest reason is supplied. Poor classifications are
+not yet derived from verified race evidence, and proposals and reasons are not persisted as experiments.
 
 **Checkpoint**: All setup and experiment behavior is verified offline; actual setup changes and real runs remain
 separately gated. The recommendation is not a verified race prediction.
@@ -132,7 +159,8 @@ claiming a capture age. Capture-clock validation, integration, and a trustworthy
 remain open; the stream must not be used to authorize driving.
 
 **Partial T022/T026**: Offline tests and a synthetic Edge page cover observed charge/power, velocity and run-time
-text formats, visible status indicators, and pause/result/finish overlays. Conflicting or unavailable readings
+text formats, visible status indicators, and pause/result/finish overlays. The observed paired distance/route-total
+text format is also parsed offline; conflicting pairs remain unknown. Conflicting or unavailable readings
 remain unknown, and an unrecognized screen is never classified as running. Live HUD comparison, route position,
 result telemetry, image-only fallback and the remaining screen tests are not implemented or verified.
 
@@ -142,14 +170,16 @@ front-x alignment for approaching objects. The calculation rejects changed frame
 100 ms old. It does not verify capture timestamps, estimate collision likelihood or establish observation
 confidence, and is not connected to driving.
 
-**Partial T023/T027**: Experimental image heuristics report possible cones, striped barriers and visible surge-strip segments
+**Partial T023/T027**: Experimental image heuristics report possible cones, tyre stacks, striped barriers and visible surge-strip segments
 using caller-calibrated lane boundaries; an empty result does not mean the road is clear. Synthetic tests cover
 scaling, lane boundaries, invalid inputs, green text/hints and association with the motion helper. On six selected
 track clips from the same owner-driven run used for calibration, 17 hand-marked cones matched with no extra
 candidates, both at original size and after resizing. On nine selected clips from that run, four unobscured
 strips matched, one obscured strip was missed, and four no-strip/hint frames produced no candidates, at both
 sizes. Seven hand-marked striped barriers in eight selected calibration clips matched with no extra candidates
-at both sizes. These are not independent accuracy measurements. Complete barrier recognition, player, lanes,
+at both sizes. For tyre stacks, 13 hand-marked examples in six selected calibration clips matched at original
+size, with no extra candidates, but all 13 were missed when resized to 748 by 350 pixels. These are not
+independent accuracy measurements. Complete tyre-stack and barrier recognition, player, lanes,
 other objects, trails and hints remain unimplemented, and the detectors are not connected to driving. The `inspect-frame` CLI command runs the
 experimental detectors on an owner-selected local track crop without opening the game or database; it reports
 the unknown capture age, unimplemented observations and an explicit safety warning.
@@ -186,6 +216,35 @@ explicit consent, fresh frames, input mapping, immediate stop and key release, a
 **Checkpoint**: Offline control remains disabled by default; live claims require T041's external prerequisites and
 observations. Every run requires new consent.
 
+**Partial T037**: The offline guard now additionally requires explicit caller-supplied native-foreground,
+run-scoped-consent and capture-freshness assertions. These booleans do not themselves verify the native window,
+obtain or revoke consent, prove capture time, or release keys; none of those integrations exists yet.
+
+**Partial T030/T035**: A Windows native probe and mocked identity checks fail closed on foreground, handle,
+process, executable path, title, visibility, minimized or cloaked state; identity is rechecked before returning.
+Process-image lookup was also checked against the local Python process. The probe has not been validated on the
+game window, bound to the game tab, connected to the guard, or used to activate a window. A successful check is
+only a snapshot and cannot alone authorize a subsequent key press.
+
+**Partial T031/T036**: A mockable consent request names the run, window and Up/Down/Space controls, accepts only
+an explicit affirmative response before the deadline, binds the grant to the run and full window identity, and
+supports one-way release. An offline wrapper persists confirmation before returning a grant and revokes before
+recording a release; failed release writes are explicit and retryable without reactivating the grant. Timestamp
+comparisons are timezone-aware, and initialized database connections protect linked race start times. Persisted
+records are not reusable grants. The synchronous adapter must enforce its own timeout. No real confirmation UI,
+focus-loss integration or key release is implemented; this is not connected to driving.
+
+**Partial T033/T039**: An isolated avoid-first planner accepts caller-supplied lane-clearance, safe-entry,
+collision-time and jump evidence, plus measured maneuver durations. It stops on unknown or conflicting facts,
+prefers a clear adjacent lane, and only proposes a jump when all jump facts are explicit and a surge strip is
+known absent. These are synthetic inputs: the current detectors cannot establish those facts, no maneuver
+durations are verified, and the planner is not connected to input or the game.
+
+**Partial T032/T038**: A mockable key boundary maps lane/jump actions to Up/Down/Space, checks the supplied
+guard on each request, releases held keys when a check fails and retries uncertain releases. It has no live
+keyboard adapter or automatic focus/consent monitoring; callers must actively refresh it, so it cannot satisfy
+immediate stop requirements or authorize driving.
+
 ## Phase 7: User Story 5 - Learn from recorded runs (P5)
 
 **Goal**: Version driving policies and compare clean-run rate and verified results using reproducible local data.
@@ -199,6 +258,18 @@ exclusion of hit, invalid, interrupted and unverified runs.
 - [ ] T045 [US5] Produce policy-history and progress reports in `FormulaERacingAgent/src/formula_e_agent/reporting/summaries.py` and expose them in `FormulaERacingAgent/src/formula_e_agent/__main__.py`.
 - [ ] T046 [US5] When authorised run evidence exists, evaluate the final policy on at least 20 attempts against the SC-005 90% clean-run target in `FormulaERacingAgent/README.md`; otherwise report the target as unverified.
 
+**Partial T042/T044/T045**: An offline evaluator and `evaluate-policy` command accept an explicit set of stored
+attempt IDs for one policy and configuration. Every known started attempt, including hits, interruptions and
+invalid or unverified runs, contributes to the denominator. A missing or unparseable start leaves the rate
+unknown. With `--save`, the evaluator records a point-in-time snapshot of selected race facts, evaluation and
+rule version; `policy-history` lists saved snapshots and the selected policy's ancestry. The evaluator does not select attempts or demonstrate
+learning, and does not establish that the chosen attempts are representative or satisfy SC-005.
+
+**Partial T043**: Policy metadata, training-run count and parent references can be saved and loaded locally.
+Parents must already exist and have an earlier timezone-aware creation timestamp. Evaluation snapshots preserve
+the selected race facts as they were when evaluated, including unknown rates, without updating aggregate policy
+fields. This does not establish that a policy has actually learned or improved.
+
 ## Phase 8: User Story 6 - Optimise the whole run (P6)
 
 **Goal**: Combine measured tactics, setup and policy evidence, ranking clean verified results by distance then
@@ -209,13 +280,17 @@ distance-first ranking while excluding hit, incomplete and unverified results fr
 
 - [ ] T047 [P] [US6] Write failing tests for measured drafting/strip tactics, setup-specific lane changes and no-hit priority in `FormulaERacingAgent/tests/unit/test_tactics.py`.
 - [ ] T048 [P] [US6] Write failing tests for route-layout repeatability and visible-only fallback in `FormulaERacingAgent/tests/unit/test_layout_model.py`.
-- [ ] T049 [P] [US6] Write failing tests for clean verified distance/time ranking and fastest full-route finishes in `FormulaERacingAgent/tests/unit/test_result_ranking.py`.
+- [X] T049 [P] [US6] Write failing tests for clean verified distance/time ranking and fastest full-route finishes in `FormulaERacingAgent/tests/unit/test_result_ranking.py`.
 - [ ] T050 [US6] Implement measurable owner-guided tactics and safe setup-conditioned lane changes in `FormulaERacingAgent/src/formula_e_agent/strategy/tactics.py`; do not treat unmeasured features as beneficial or jump surge strips.
 - [ ] T051 [US6] Persist road-feature observations and expose layout predictions only after repeatability is demonstrated in `FormulaERacingAgent/src/formula_e_agent/strategy/layout_model.py` and `FormulaERacingAgent/src/formula_e_agent/persistence/repository.py`.
 - [ ] T052 [US6] Combine avoid-first decisions, measured drafting/strip tactics and confirmed layout predictions in `FormulaERacingAgent/src/formula_e_agent/strategy/planner.py`.
-- [ ] T053 [US6] Compare clean verified policy/configuration results by distance then time, keeping the fastest verified full-route result separately, in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py`.
+- [X] T053 [US6] Compare clean verified policy/configuration results by distance then time, keeping the fastest verified full-route result separately, in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py`.
 - [ ] T054 [US6] Report tactic evidence, leaderboard snapshot, best clean result and policy trends in `FormulaERacingAgent/src/formula_e_agent/reporting/summaries.py`.
 - [ ] T055 [US6] When authorised comparable run evidence exists, evaluate SC-006's 10% distance or full-route time improvement against the baseline in `FormulaERacingAgent/README.md`; otherwise report the target as unverified.
+
+**Partial T054**: The offline `rank-races` command reports recorded clean verified results and exclusions, with a
+separate fastest full-route finish. It does not report tactic evidence, leaderboard snapshots or policy trends.
+Comparisons reject mixed target distances; matching targets alone do not prove comparable race conditions.
 
 ## Phase 9: Polish and validation
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime
 from os import PathLike, fspath
 from pathlib import Path
 
@@ -66,7 +67,9 @@ CREATE TABLE IF NOT EXISTS setup_measurements (
     ),
     setup_role TEXT NOT NULL CHECK (setup_role IN ('fitted', 'candidate')),
     description TEXT,
-    evidence_ref TEXT
+    evidence_ref TEXT,
+    raw_text TEXT,
+    development_preview INTEGER CHECK (development_preview IN (0, 1))
 );
 
 CREATE INDEX IF NOT EXISTS ix_setup_measurements_evaluation
@@ -96,6 +99,19 @@ CREATE TABLE IF NOT EXISTS policy_versions (
     ),
     notes TEXT
 );
+
+CREATE TABLE IF NOT EXISTS policy_evaluation_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    policy_version_id TEXT NOT NULL REFERENCES policy_versions(policy_version_id),
+    configuration_id TEXT NOT NULL REFERENCES car_configurations(configuration_id),
+    created_at TEXT NOT NULL,
+    method_version TEXT NOT NULL,
+    evaluation_json TEXT NOT NULL,
+    attempt_evidence_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_policy_snapshots_history
+    ON policy_evaluation_snapshots(policy_version_id, created_at, snapshot_id);
 
 CREATE TABLE IF NOT EXISTS experiments (
     experiment_id TEXT PRIMARY KEY,
@@ -163,6 +179,113 @@ CREATE TABLE IF NOT EXISTS races (
     CHECK (started_at IS NULL OR ended_at IS NULL OR ended_at >= started_at)
 );
 
+CREATE TABLE IF NOT EXISTS setup_recommendations (
+    recommendation_id TEXT PRIMARY KEY,
+    evaluation_id TEXT NOT NULL REFERENCES setup_evaluations(evaluation_id),
+    configuration_id TEXT NOT NULL REFERENCES car_configurations(configuration_id),
+    created_at TEXT NOT NULL,
+    method_version TEXT NOT NULL CHECK (length(trim(method_version)) > 0),
+    rationale TEXT NOT NULL CHECK (length(trim(rationale)) > 0),
+    status TEXT NOT NULL CHECK (status IN ('provisional', 'verified', 'rejected')),
+    owner_approved_at TEXT,
+    confirming_race_id TEXT REFERENCES races(race_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS setup_recommendation_verify_insert
+BEFORE INSERT ON setup_recommendations
+WHEN NEW.status = 'verified' AND NOT EXISTS (
+    SELECT 1 FROM races
+    WHERE race_id = NEW.confirming_race_id AND configuration_id = NEW.configuration_id
+        AND status = 'ended' AND game_verified = 1 AND hits_taken = 0
+        AND end_reason IN ('reached_cambridge', 'charge_empty')
+)
+BEGIN
+    SELECT RAISE(ABORT, 'verified recommendation requires a clean verified race for its configuration');
+END;
+
+CREATE TRIGGER IF NOT EXISTS setup_recommendation_verify_update
+BEFORE UPDATE ON setup_recommendations
+WHEN NEW.status = 'verified' AND NOT EXISTS (
+    SELECT 1 FROM races
+    WHERE race_id = NEW.confirming_race_id AND configuration_id = NEW.configuration_id
+        AND status = 'ended' AND game_verified = 1 AND hits_taken = 0
+        AND end_reason IN ('reached_cambridge', 'charge_empty')
+)
+BEGIN
+    SELECT RAISE(ABORT, 'verified recommendation requires a clean verified race for its configuration');
+END;
+
+CREATE TRIGGER IF NOT EXISTS setup_recommendation_protect_race
+BEFORE UPDATE ON races
+WHEN EXISTS (
+    SELECT 1 FROM setup_recommendations
+    WHERE confirming_race_id = OLD.race_id AND status = 'verified'
+        AND NOT (
+            NEW.configuration_id IS configuration_id
+            AND NEW.status IS 'ended' AND NEW.game_verified IS 1 AND NEW.hits_taken IS 0
+            AND (NEW.end_reason IS 'reached_cambridge' OR NEW.end_reason IS 'charge_empty')
+        )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'change recommendation status before invalidating its confirming race');
+END;
+
+CREATE TABLE IF NOT EXISTS control_confirmations (
+    confirmation_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE CHECK (length(trim(run_id)) > 0),
+    race_id TEXT UNIQUE REFERENCES races(race_id),
+    confirmed_at TEXT NOT NULL,
+    released_at TEXT,
+    window_title TEXT NOT NULL CHECK (length(trim(window_title)) > 0),
+    window_handle INTEGER NOT NULL CHECK (window_handle > 0),
+    process_id INTEGER NOT NULL CHECK (process_id > 0),
+    executable_path TEXT NOT NULL CHECK (length(trim(executable_path)) > 0),
+    permitted_keys_json TEXT NOT NULL CHECK (permitted_keys_json = '["Up","Down","Space"]'),
+    release_reason TEXT,
+    CHECK (race_id IS NULL OR race_id = run_id),
+    CHECK (
+        (released_at IS NULL AND release_reason IS NULL)
+        OR (
+            released_at IS NOT NULL AND release_reason IS NOT NULL
+            AND release_reason IN ('run_ended', 'owner_withdrew', 'foreground_lost', 'safety_stop')
+            AND released_at >= confirmed_at
+        )
+    )
+);
+
+CREATE TRIGGER IF NOT EXISTS confirmation_race_start_update_v2
+BEFORE UPDATE OF race_id, confirmed_at ON control_confirmations
+WHEN NEW.race_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM races
+    WHERE race_id = NEW.race_id AND started_at IS NOT NULL
+        AND consent_timestamp_at_or_after(started_at, NEW.confirmed_at) != 1
+)
+BEGIN
+    SELECT RAISE(ABORT, 'race started before owner confirmation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS confirmation_race_start_insert_v2
+BEFORE INSERT ON control_confirmations
+WHEN NEW.race_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM races
+    WHERE race_id = NEW.race_id AND started_at IS NOT NULL
+        AND consent_timestamp_at_or_after(started_at, NEW.confirmed_at) != 1
+)
+BEGIN
+    SELECT RAISE(ABORT, 'race started before owner confirmation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS confirmation_race_start_protect_v2
+BEFORE UPDATE OF started_at ON races
+WHEN NEW.started_at IS NOT NULL AND EXISTS (
+    SELECT 1 FROM control_confirmations
+    WHERE race_id = NEW.race_id
+        AND consent_timestamp_at_or_after(NEW.started_at, confirmed_at) != 1
+)
+BEGIN
+    SELECT RAISE(ABORT, 'race started before owner confirmation');
+END;
+
 CREATE TABLE IF NOT EXISTS driving_decisions (
     decision_id TEXT PRIMARY KEY,
     race_id TEXT NOT NULL REFERENCES races(race_id),
@@ -214,9 +337,37 @@ CREATE INDEX IF NOT EXISTS ix_road_features_race_distance
 """
 
 
+def parse_consent_timestamp(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Confirmation timestamp must be ISO 8601 with a timezone.") from error
+    if parsed.utcoffset() is None:
+        raise ValueError("Confirmation timestamp must include a timezone.")
+    return parsed
+
+
+def _timestamp_at_or_after(value: str, earlier: str) -> int:
+    try:
+        return int(parse_consent_timestamp(value) >= parse_consent_timestamp(earlier))
+    except ValueError:
+        return 0
+
+
 def initialize_database(connection: sqlite3.Connection) -> None:
+    connection.create_function("consent_timestamp_at_or_after", 2, _timestamp_at_or_after)
     connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript(_SCHEMA)
+    measurement_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(setup_measurements)")
+    }
+    if "raw_text" not in measurement_columns:
+        connection.execute("ALTER TABLE setup_measurements ADD COLUMN raw_text TEXT")
+    if "development_preview" not in measurement_columns:
+        connection.execute(
+            "ALTER TABLE setup_measurements ADD COLUMN development_preview INTEGER "
+            "CHECK (development_preview IN (0, 1))"
+        )
     connection.commit()
 
 

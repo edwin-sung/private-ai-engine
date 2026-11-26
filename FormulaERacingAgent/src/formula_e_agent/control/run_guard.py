@@ -12,6 +12,9 @@ class RunSafetyContext:
     screen: GameScreen = GameScreen.UNKNOWN
     frame_age_ms: float | None = None
     hits_taken: int | None = None
+    native_foreground_verified: bool = False
+    run_consent_active: bool = False
+    capture_freshness_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -27,8 +30,14 @@ def assess_run_safety(context: RunSafetyContext) -> SafetyDecision:
         return SafetyDecision(False, "organiser permission is not confirmed")
     if context.visible is not True:
         return SafetyDecision(False, "the owner-visible game window is not confirmed")
+    if context.native_foreground_verified is not True:
+        return SafetyDecision(False, "native game-window foreground is not verified")
+    if context.run_consent_active is not True:
+        return SafetyDecision(False, "run-scoped owner consent is not active")
     if context.screen is not GameScreen.RUNNING:
         return SafetyDecision(False, "the game is not in a running state")
+    if context.capture_freshness_verified is not True:
+        return SafetyDecision(False, "frame capture freshness is not verified")
     if (
         context.frame_age_ms is None
         or isinstance(context.frame_age_ms, bool)

@@ -41,22 +41,81 @@ optional frame-swap timestamp do not establish capture age; synthetic Edge frame
 timestamps ahead of the local wall clock. Do not use these observations to authorize driving. Track geometry
 and viewport scaling must also be verified by the caller.
 
-The partial HUD reader recognizes documented charge/power, velocity and run-time text formats and visible
+The partial HUD reader recognizes documented charge/power, velocity, run-time and paired route-distance text formats and visible
 status and pause/result/finish indicators. Missing or conflicting values remain unknown; it does not identify a
-running state. Image-only fallback, route position, result telemetry and live HUD comparison remain outstanding.
+running state. Image-only fallback, route-stop position, result telemetry and live HUD comparison remain outstanding.
 The reader is not exposed by the CLI.
 
-Setup evaluation and individual measurement records can be persisted locally. Garage measurement capture,
-development-preview separation, recommendation persistence and restoration verification are not yet implemented;
-no setup changes are made by this storage layer.
+Setup evaluation, individual measurement and recommendation records can be persisted locally. A verified
+recommendation requires a clean game-verified race for the same configuration, but this alone does not establish
+comparative performance; verification is an explicit caller assertion. Live Garage measurement capture and
+restoration verification are not yet implemented.
+No setup changes are made by this storage layer.
+An offline helper enumerates the caller-supplied free-option matrix and reports seen and unseen combinations.
+This coverage does not indicate whether the measurements for any combination are complete.
+An offline cell parser recognizes the observed acceleration, top-speed and charge-use formats, preserving raw
+text and reporting unsupported or missing values. Its development-preview flag is caller-supplied and persisted;
+unknown and unfitted-preview measurements are excluded from comparisons.
+A read-only table reader and atomic measurement recorder have been tested with mocked data and a synthetic Edge
+page only. The reader is not exposed by the CLI and has not been verified against the live game.
+An injected evaluation workflow tests approval and restoration with a mock adapter only; preview behavior has not
+been verified in the live Garage, and no live setup-changing adapter is available.
+
+To compare saved measurements for an existing evaluation without connecting to the game:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent compare-setups EVALUATION_ID
+```
+
+The command reports a provisional Pareto frontier, dominated and excluded configurations, and ignored measurements.
+It requires the original and compared configurations to contain matching known fitted development levels in
+`component_settings.development_levels`, with integer values for Pace, Range, Regen, Slipstream and Resilience.
+It compares only acceleration, top speed and clear-air charge use; it does not predict race results or choose
+among incomparable trade-offs. Missing evidence is reported rather than inferred. Reading an older database may
+add nullable measurement-provenance columns; existing values remain unknown.
+
+To rank existing locally recorded results without connecting to the game:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent rank-races
+.\.venv\Scripts\python.exe -m formula_e_agent rank-races --configuration CONFIGURATION_ID --policy POLICY_VERSION_ID
+```
+
+Either filter is optional. The report ranks clean, ended, game-verified races with known start and end times by
+distance then time, lists excluded records and separately reports the fastest full-route finish. No qualifying
+result produces `no_clean_results` and exit code 2. Mixed target distances are rejected; equal targets do not
+establish that game versions, route conditions or other circumstances are comparable.
+
+To evaluate a fixed, owner-selected set of stored attempts:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent evaluate-policy POLICY_ID CONFIGURATION_ID RACE_ID_1 RACE_ID_2
+.\.venv\Scripts\python.exe -m formula_e_agent evaluate-policy POLICY_ID CONFIGURATION_ID RACE_ID_1 RACE_ID_2 --save
+.\.venv\Scripts\python.exe -m formula_e_agent policy-history POLICY_ID
+```
+
+Each selected ID must belong to that policy and configuration. The report includes the fixed IDs and counts all
+known started attempts, including hits, invalid and interrupted runs. If a start time is unknown or invalid, the
+rate is unknown and the command exits with code 2. Selecting only successful attempts would bias the result; this
+command rejects mixed route targets but does not establish that the selection is complete, representative or
+meets the 20-attempt targets. By default evaluation does not save a snapshot; `--save` records the selected race
+facts, evaluation, rule version and UTC time. Even an unknown rate is saved when requested, while still returning
+exit code 2. `policy-history` lists the policy ancestry and stored snapshots for that policy; they preserve evidence after race records change, but
+do not establish comparable conditions or learning. Snapshot creation fails explicitly if evidence contains
+non-finite numbers.
 
 The motion-association helper currently operates only on caller-supplied detections and capture timestamps. It
 reports ambiguous matches as unknown and rejects stale or geometrically inconsistent frames. A horizontal
 front-alignment estimate is not a collision prediction, and timestamps supplied by the observation-only
-screencast have not been verified for control. Experimental heuristics find possible cones, striped barriers and
+screencast have not been verified for control. Experimental heuristics find possible cones, tyre stacks, striped barriers and
 visible surge-strip segments when supplied calibrated lane boundaries, but cannot establish that an empty lane is safe.
-An obscured strip was missed in the small recorded sample. Other object recognition and driving integration
+An obscured strip was missed in the small recorded sample. All 13 hand-marked tyres in six calibration clips
+were missed when those clips were resized to 748 by 350 pixels. Other object recognition and driving integration
 remain outstanding.
+
+The offline avoid-first planner requires explicit lane-clearance, safe-entry, collision and jump evidence, as well
+as measured maneuver times. These inputs are not provided by the experimental detectors; do not connect its
+decisions to game input without independently validated perception, timing and all control safeguards.
 
 ## Inspect an offline track crop
 
@@ -68,7 +127,7 @@ With an owner-permitted image already cropped to the track, run from `FormulaERa
 
 Supply the four lane boundaries in the image's own pixel coordinates: road top, first divider, second divider,
 and road bottom. The values above are only an example for a particular 1199-by-490 crop; inspect and calibrate
-each image geometry rather than assuming they apply. The command emits JSON with possible cones, striped barriers
+each image geometry rather than assuming they apply. The command emits JSON with possible cones, tyre stacks, striped barriers
 and strip segments, the supplied geometry, unknown capture age, unimplemented observations and a safety warning. It does
 not open the browser, access the game, save the image or send input. The output is not suitable for driving.
 
@@ -116,8 +175,9 @@ coverage is unverified.
 
 ## Planned setup evaluation
 
-The setup recommender is not implemented yet. Once available, it will read the Garage's visible controlled-test
-measurements for each of the 27 free combinations of Power delivery, Aerodynamics, and Tyres and chassis. It will
+The offline comparison described above is provisional; live Garage collection is not implemented yet. The planned
+evaluation will read the Garage's visible controlled-test measurements for each of the 27 free combinations of
+Power delivery, Aerodynamics, and Tyres and chassis. It will
 show the evidence and trade-offs in a provisional recommendation; the game explicitly says these tests do not
 predict race distance. Verified race results, not the controlled measurements alone, determine whether a setup
 is actually better.

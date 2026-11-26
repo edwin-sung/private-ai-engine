@@ -263,6 +263,25 @@ Sources: the game's Quick start guide, garage screens, HUD, leaderboard and one 
   Space on this screen starts a new scored run. The agent reads this block as on-screen text for its per-run
   metrics.
 
+## Additional owner-provided recording (26 Nov 2026)
+
+The 121-second recording was sampled locally at selected timestamps; it was not copied into the repository.
+The samples are descriptive evidence, not a measured comparison of tactics or a complete annotation.
+
+- At 12 s, the Setup screen displays Endurance, Tow and Agile. Its descriptions state that Endurance has 20%
+  less power and draw; Tow has 15% more open-air drag but 18 percentage points more drag reduction in a safe tow;
+  and Agile has 20% quicker lane changes but 8 percentage points less impact absorption. These are displayed
+  setup descriptions, not measured effects on this run or proof of the fitted setup.
+- At 84 s, road traffic, tyre stacks, cones and a lane hint are visible together. At 108 s, the scene has changed
+  to the Calais-to-Dover ferry: boats and buoy-like markers appear on water, and the HUD says "BOAT POWER" and
+  "NO DRAIN AT SEA". Road-lane appearance and obstacle detectors must not be assumed valid there.
+- At 118 s, the result screen shows a rock collision used the last hit, 1,233.577 km, 6.423 km short of Dover,
+  and a run time of 100.38 s. It is still showing verification in progress at that sampled instant. This hit run
+  is not a clean success, regardless of its distance.
+
+The recording does not by itself quantify lane-change cost, drafting benefit or strip benefit. Compare timestamped
+observations and controlled, verified runs before assigning tactic weights or claiming causation.
+
 ## Leaderboard benchmarks (read 26 Nov 2026)
 
 Read once at 10:54 UTC from the leaderboard text already in the page, without any click. Only numbers were kept;

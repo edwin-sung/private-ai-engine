@@ -12,6 +12,7 @@ from formula_e_agent.perception.recognizer import (
     find_possible_barriers,
     find_possible_cones,
     find_possible_surge_strips,
+    find_possible_tyres,
 )
 
 
@@ -21,6 +22,39 @@ def frame(timestamp, detections, *, width=1000, height=500):
 
 def detection(kind, lane, left, right):
     return TrackDetection(kind, lane, left, right)
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.625])
+def test_possible_tyre_recognition_requires_dark_shape_and_highlights(scale):
+    image = np.full((490, 1199, 3), 75, dtype=np.uint8)
+    cv2.ellipse(image, (510, 410), (13, 10), 0, 0, 360, (35, 40, 45), -1)
+    cv2.line(image, (505, 405), (515, 408), (160, 165, 170), 2)
+    cv2.line(image, (506, 411), (516, 414), (160, 165, 170), 2)
+    cv2.ellipse(image, (700, 410), (13, 10), 0, 0, 360, (35, 40, 45), -1)
+    if scale != 1:
+        image = cv2.resize(image, None, fx=scale, fy=scale)
+    edges = tuple(round(y * scale) for y in (257, 320, 386, 455))
+    candidates = find_possible_tyres(image, lane_edges=edges)
+    assert len(candidates) == 1
+    assert candidates[0].kind == "possible_tyre_stack"
+    assert candidates[0].lane == 3
+    assert candidates[0].left_x <= 510 * scale <= candidates[0].right_x
+
+
+@pytest.mark.parametrize("y", [257, 261, 320, 386, 451, 455])
+def test_tyre_candidate_cannot_be_assigned_across_lane_boundaries(y):
+    image = np.full((490, 1199, 3), 75, dtype=np.uint8)
+    cv2.ellipse(image, (510, y), (13, 10), 0, 0, 360, (35, 40, 45), -1)
+    cv2.line(image, (505, y - 5), (515, y - 2), (100, 105, 110), 1)
+    cv2.line(image, (506, y + 1), (516, y + 4), (100, 105, 110), 1)
+    assert find_possible_tyres(image, lane_edges=(257, 320, 386, 455)) == ()
+
+
+def test_tyre_highlights_must_not_come_from_bright_background():
+    image = np.full((490, 1199, 3), 120, dtype=np.uint8)
+    cv2.ellipse(image, (510, 410), (13, 10), 0, 0, 360, (35, 40, 45), -1)
+
+    assert find_possible_tyres(image, lane_edges=(257, 320, 386, 455)) == ()
 
 
 def associate(previous, current, *, now_ns=1_060_000_000, front=100, limit=30):
@@ -369,3 +403,5 @@ def test_rejects_invalid_images_and_lane_calibration(image, edges):
         find_possible_surge_strips(image, lane_edges=edges)
     with pytest.raises(ValueError):
         find_possible_barriers(image, lane_edges=edges)
+    with pytest.raises(ValueError):
+        find_possible_tyres(image, lane_edges=edges)

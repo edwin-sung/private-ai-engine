@@ -192,3 +192,46 @@ def find_possible_barriers(
             )
         )
     return tuple(sorted(candidates, key=lambda item: (item.left_x, item.lane)))
+
+
+def find_possible_tyres(
+    image: NDArray[np.uint8],
+    *,
+    lane_edges: tuple[int, int, int, int],
+) -> tuple[TrackDetection, ...]:
+    """Find possible tyre stacks, not a complete or safety-validated detection."""
+    hsv, normalized_edges = _track_hsv(image, lane_edges)
+    width = image.shape[1]
+    mask = cv2.inRange(hsv, (0, 0, 0), (180, 160, 65))
+    mask = cv2.morphologyEx(
+        mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    )
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    candidates: list[TrackDetection] = []
+    for contour in contours:
+        x, y, box_width, box_height = cv2.boundingRect(contour)
+        if (
+            not 19 <= box_width <= 30
+            or not 15 <= box_height <= 24
+            or not 110 <= cv2.contourArea(contour) <= 500
+        ):
+            continue
+        lane = _lane_for_bounds(y, box_height, normalized_edges)
+        if lane is None:
+            continue
+        highlights = cv2.inRange(
+            hsv[y:y + box_height, x:x + box_width], (0, 0, 90), (180, 180, 255)
+        )
+        silhouette = np.zeros((box_height, box_width), dtype=np.uint8)
+        cv2.drawContours(silhouette, [contour], -1, 255, cv2.FILLED, offset=(-x, -y))
+        if cv2.countNonZero(cv2.bitwise_and(highlights, silhouette)) < 6:
+            continue
+        candidates.append(
+            TrackDetection(
+                kind="possible_tyre_stack",
+                lane=lane,
+                left_x=math.floor(x * width / _REFERENCE_WIDTH),
+                right_x=math.ceil((x + box_width) * width / _REFERENCE_WIDTH),
+            )
+        )
+    return tuple(sorted(candidates, key=lambda item: (item.left_x, item.lane)))

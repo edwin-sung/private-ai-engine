@@ -17,6 +17,44 @@ def test_parses_observed_hud_values_and_preserves_zero():
     assert hud.screen is GameScreen.UNKNOWN
 
 
+def test_parses_observed_route_distance_and_target_without_guessing_remaining_distance():
+    hud = parse_visible_hud(
+        "Race\nCHARGE 100% / 298 KW\nVELOCITY\n0 km/h\n"
+        "RUN TIME\n0.00 s\n0 km\nOF 1,480 KM\n"
+    )
+    assert hud.distance_km == 0
+    assert hud.route_length_km == 1480
+
+
+def test_route_distance_preserves_visible_decimal_reading():
+    hud = parse_visible_hud(
+        "Race\nCHARGE 2% / 298 KW\nVELOCITY\n300 km/h\n"
+        "RUN TIME\n88.3 s\n1,195.321 km\nOF 1,480 KM\n"
+    )
+    assert hud.distance_km == pytest.approx(1195.321)
+    assert hud.route_length_km == 1480
+
+
+@pytest.mark.parametrize("route_text", [
+    "unknown\nOF 1,480 KM",
+    "0 km\nOF 0 KM",
+    "0 km\nOF 1,480 KM\n12 km\nOF 1,480 KM",
+    "0 km\nOF 1,480 KM\n0 km\nOF 1,500 KM",
+])
+def test_missing_invalid_or_conflicting_route_pairs_remain_unknown(route_text):
+    hud = parse_visible_hud(
+        f"Race\nCHARGE 100% / 298 KW\nVELOCITY\n0 km/h\nRUN TIME\n0 s\n{route_text}"
+    )
+    assert hud.distance_km is None
+    assert hud.route_length_km is None
+
+
+def test_distance_like_text_without_hud_context_is_not_a_route_observation():
+    hud = parse_visible_hud("100 km\nOF 1,480 KM")
+    assert hud.distance_km is None
+    assert hud.route_length_km is None
+
+
 def test_missing_invalid_or_conflicting_readings_are_unavailable():
     hud = parse_visible_hud(
         "CHARGE 101% / 298 KW\nVELOCITY\n200 km/h\n"

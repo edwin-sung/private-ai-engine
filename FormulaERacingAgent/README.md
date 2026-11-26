@@ -32,23 +32,66 @@ observation-only frames and has been tested on an isolated synthetic Edge page. 
 optional CDP swap timestamp, not a verified capture age. It is not integrated into the CLI or an autoplay loop
 and cannot authorize driving until capture freshness is independently verified.
 
-Local storage supports setup-evaluation records and individual fitted/candidate measurements, but does not yet
-capture Garage measurements, separate development previews, produce recommendations or verify restoration.
+The offline run guard requires caller-supplied foreground, run-consent and capture-freshness assertions. It
+does not independently verify them, revoke consent or release keys; it is not connected to game control.
+A separate Windows native identity probe has mocked tests but has not been validated against or bound to the
+game window. Its point-in-time result alone cannot authorize an action.
+An offline consent helper can save a run- and window-bound confirmation before returning a mocked grant, and
+revoke it before recording a release. A failed release write leaves the in-memory grant revoked and can be
+retried. Persisted records are audit evidence, not reusable grants. The database timestamp safeguards require
+connections initialized with the package's database helper. No real confirmation UI, focus-loss integration or
+automatic key release is connected yet.
+An isolated mocked input boundary checks supplied safety state and releases tracked keys on failed checks; it
+does not monitor focus or consent automatically and has no live keyboard adapter.
 
-An offline-tested HUD reader recognizes the documented charge/power, velocity and run-time formats, visible
-status indicators and pause/result/finish overlays. It does not infer a running state from HUD values. Live
-comparison, route position, result telemetry and image-only fallback are not yet implemented or verified; the
+Local storage supports setup-evaluation records, individual fitted/candidate measurements and recommendation
+records. A recorded verified recommendation must reference a clean game-verified race using the same setup;
+this is a necessary evidence check, not proof that the setup outperformed alternatives. The caller must assess
+comparative results and explicitly set the status. Live Garage measurement capture and restoration verification
+are not yet implemented.
+Offline helpers enumerate caller-supplied free setup options and track observed combinations without claiming
+their measurements are complete. They also parse the three observed controlled-test formats, preserving raw
+text, unavailable values and caller-supplied preview status. A read-only table reader and atomic recorder have
+been tested on mocked data and a synthetic Edge page, not against the live Garage. No helper changes the game.
+An injected setup-evaluation workflow has mocked tests for approval, restoration and cancellation, but has no
+live Garage adapter. Preview mode must not be used until its read-only behavior is independently verified.
+An offline selector proposes one-variable setup changes and accepts explicit reasons to retest combinations the
+caller identifies as poor. It does not establish those classifications from race evidence.
+The offline `compare-setups` CLI compares saved observations on three controlled tests, excluding unknown or
+unfitted development previews and configurations without matching known development levels. Its Pareto frontier
+is provisional and does not predict race performance or account for all driving trade-offs.
+
+The offline `rank-races` command reports stored clean verified races by distance, then time, and separately
+identifies the fastest verified full-route finish. It reports excluded records and rejects mixed route targets.
+Matching targets alone do not prove that conditions are comparable; no race results are invented.
+The offline `evaluate-policy` command evaluates an explicitly supplied set of attempt IDs for one policy and
+configuration. Every known started attempt contributes to the denominator, even after a hit or interruption;
+unknown start times leave the rate unknown. It neither selects a representative set nor establishes learning.
+With `--save`, it stores the evaluation, selected race facts and rule version as a point-in-time snapshot;
+`policy-history` lists snapshots and the policy's ancestry. Later edits to race records do not change saved evidence. This does not capture
+all race conditions or establish that snapshots are comparable. Policy metadata, training-run counts and parent
+references can also be stored and reloaded locally; learning is not implemented.
+
+An offline-tested HUD reader recognizes the documented charge/power, velocity, run-time and paired route-distance
+formats, visible status indicators and pause/result/finish overlays. It does not infer a running state from HUD values. Live
+comparison, route-stop position, result telemetry and image-only fallback are not yet implemented or verified; the
 reader is not connected to the CLI or driving loop.
+
+An isolated avoid-first planner has synthetic tests for lane, collision and jump forecasts. It cannot infer safe
+lanes from missing detections and is not connected to the game or keyboard; its required safety evidence and
+maneuver durations have not been verified.
 
 An offline-tested motion helper can associate unambiguous, caller-supplied detections across two fresh,
 same-sized frames and estimate horizontal speed and time to align with the player's front x-coordinate. It does
 not establish capture freshness, predict collisions or authorize control. An experimental image heuristic
-identifies possible cones, striped barriers and visible surge-strip segments using manually calibrated lane boundaries. It is not
+identifies possible cones, tyre stacks, striped barriers and visible surge-strip segments using manually calibrated lane boundaries. It is not
 complete: missing candidates do not mean the road is clear, and no driving decisions use it. It matched 17
 hand-marked cones in six selected clips from the calibration run. In nine selected clips from that run, it
 matched four unobscured strips, missed one obscured strip, and produced no candidates in four no-strip/hint
 frames. In eight selected clips from that run, seven hand-marked striped barriers matched with no extra
-candidates. Results were the same for resized copies; these are calibration samples, not independent accuracy
+candidates. Results for those classes were the same for resized copies. For tyre stacks, 13 hand-marked
+examples in six selected calibration clips matched at their original size, with no extra candidates; all 13
+were missed after resizing to 748 by 350 pixels. These are calibration samples, not independent accuracy
 measurements, and broader accuracy remains unmeasured.
 Use the offline `inspect-frame` command described in the
 [developer quickstart](../specs/001-formula-e-racing-agent/quickstart.md) to inspect a local track crop without
