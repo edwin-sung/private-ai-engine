@@ -1,0 +1,371 @@
+import cv2
+import numpy as np
+import pytest
+
+from formula_e_agent.capture.frame_source import FrameUnavailableError
+from formula_e_agent.perception.game_state import (
+    DetectionFrame,
+    TrackDetection,
+    associate_detections,
+)
+from formula_e_agent.perception.recognizer import (
+    find_possible_barriers,
+    find_possible_cones,
+    find_possible_surge_strips,
+)
+
+
+def frame(timestamp, detections, *, width=1000, height=500):
+    return DetectionFrame(timestamp, width, height, tuple(detections))
+
+
+def detection(kind, lane, left, right):
+    return TrackDetection(kind, lane, left, right)
+
+
+def associate(previous, current, *, now_ns=1_060_000_000, front=100, limit=30):
+    return associate_detections(
+        previous,
+        current,
+        now_ns=now_ns,
+        player_front_x=front,
+        max_displacement_px=limit,
+    )
+
+
+def test_associates_only_matching_kind_and_lane_and_estimates_alignment():
+    previous = frame(1_000_000_000, [
+        detection("cone", 1, 200, 220),
+        detection("car", 2, 200, 240),
+    ])
+    current = frame(1_050_000_000, [
+        detection("car", 2, 195, 235),
+        detection("cone", 1, 190, 210),
+        detection("cone", 3, 195, 215),
+    ])
+
+    car, cone, new = associate(previous, current)
+
+    assert car.horizontal_speed_px_s == pytest.approx(-100)
+    assert car.seconds_until_front_alignment == pytest.approx(0.95)
+    assert cone.horizontal_speed_px_s == pytest.approx(-200)
+    assert cone.seconds_until_front_alignment == pytest.approx(0.45)
+    assert new.previous is None
+    assert new.horizontal_speed_px_s is None
+    assert new.seconds_until_front_alignment is None
+
+
+def test_ambiguous_nearby_objects_are_not_associated():
+    previous = frame(1_000_000_000, [
+        detection("car", 1, 200, 220),
+        detection("car", 1, 210, 230),
+    ])
+    current = frame(1_050_000_000, [detection("car", 1, 195, 215)])
+
+    (result,) = associate(previous, current)
+
+    assert result.previous is None
+    assert result.horizontal_speed_px_s is None
+    assert result.seconds_until_front_alignment is None
+
+
+def test_one_previous_object_cannot_match_multiple_current_objects():
+    previous = frame(1_000_000_000, [detection("car", 1, 200, 220)])
+    current = frame(1_050_000_000, [
+        detection("car", 1, 190, 210),
+        detection("car", 1, 195, 215),
+    ])
+
+    assert all(item.previous is None for item in associate(previous, current))
+
+
+def test_different_kind_or_excessive_displacement_is_not_associated():
+    previous = frame(1_000_000_000, [detection("cone", 1, 200, 220)])
+    current = frame(1_050_000_000, [
+        detection("car", 1, 190, 210),
+        detection("cone", 1, 160, 180),
+    ])
+
+    assert all(item.previous is None for item in associate(previous, current))
+
+
+@pytest.mark.parametrize(
+    ("previous_left", "current_left"),
+    [(200, 200), (190, 200), (110, 100), (105, 95)],
+)
+def test_stationary_receding_or_overlapping_objects_have_no_alignment_time(
+    previous_left, current_left
+):
+    previous = frame(1_000_000_000, [detection("cone", 1, previous_left, previous_left + 20)])
+    current = frame(1_050_000_000, [detection("cone", 1, current_left, current_left + 20)])
+
+    (result,) = associate(previous, current)
+
+    assert result.previous is not None
+    assert result.seconds_until_front_alignment is None
+
+
+@pytest.mark.parametrize(
+    ("previous_time", "current_time", "now_ns"),
+    [
+        (1_000_000_000, 1_050_000_000, 1_100_000_000),
+        (1_050_000_000, 1_050_000_000, 1_060_000_000),
+        (1_060_000_000, 1_050_000_000, 1_070_000_000),
+        (1_000_000_000, 1_050_000_000, 1_040_000_000),
+    ],
+)
+def test_stale_reordered_or_future_frames_are_rejected(previous_time, current_time, now_ns):
+    with pytest.raises(FrameUnavailableError):
+        associate(frame(previous_time, []), frame(current_time, []), now_ns=now_ns)
+
+
+def test_changed_frame_geometry_cannot_be_associated():
+    with pytest.raises(FrameUnavailableError, match="geometry"):
+        associate(frame(1_000_000_000, []), frame(1_050_000_000, [], width=800))
+
+
+@pytest.mark.parametrize(
+    ("front", "limit"),
+    [(float("nan"), 30), (-1, 30), (100, 0), (100, float("inf"))],
+)
+def test_invalid_tracking_parameters_are_rejected(front, limit):
+    with pytest.raises(ValueError):
+        associate(
+            frame(1_000_000_000, []),
+            frame(1_050_000_000, []),
+            front=front,
+            limit=limit,
+        )
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        detection("", 1, 10, 20),
+        detection("car", 0, 10, 20),
+        detection("car", 1, 20, 10),
+        detection("car", 1, 10, 1001),
+        detection("car", 1, float("nan"), 20),
+    ],
+)
+def test_invalid_detection_geometry_is_rejected(item):
+    with pytest.raises(ValueError):
+        associate(frame(1_000_000_000, []), frame(1_050_000_000, [item]))
+
+
+def synthetic_track(offset=0):
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    for x, y in ((200, 266), (700, 397), (400, 100)):
+        x += offset
+        cv2.fillConvexPoly(
+            image,
+            np.array([[x + 10, y], [x, y + 20], [x + 20, y + 20]], dtype=np.int32),
+            (0, 130, 255),
+        )
+        cv2.line(image, (x + 5, y + 12), (x + 15, y + 12), (255, 255, 255), 2)
+    cv2.rectangle(image, (500, 330), (520, 350), (0, 130, 255), -1)
+    return image
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+def test_finds_possible_cones_in_calibrated_lanes_at_different_scales(scale):
+    image = synthetic_track()
+    if scale != 1:
+        image = cv2.resize(image, None, fx=scale, fy=scale)
+    edges = tuple(round(y * scale) for y in (257, 320, 386, 455))
+
+    candidates = find_possible_cones(image, lane_edges=edges)
+
+    assert [(candidate.kind, candidate.lane) for candidate in candidates] == [
+        ("possible_cone", 1),
+        ("possible_cone", 3),
+    ]
+    assert candidates[0].left_x == pytest.approx(200 * scale, abs=4)
+    assert candidates[1].left_x == pytest.approx(700 * scale, abs=4)
+
+
+def test_possible_cones_can_be_associated_between_synthetic_frames():
+    edges = (257, 320, 386, 455)
+    previous = frame(
+        1_000_000_000, find_possible_cones(synthetic_track(), lane_edges=edges),
+        width=1199, height=490,
+    )
+    current = frame(
+        1_050_000_000, find_possible_cones(synthetic_track(offset=-10), lane_edges=edges),
+        width=1199, height=490,
+    )
+
+    estimates = associate(previous, current)
+
+    assert len(estimates) == 2
+    assert all(item.horizontal_speed_px_s == pytest.approx(-200) for item in estimates)
+
+
+def test_does_not_assign_a_cone_crossing_a_lane_boundary():
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    cv2.fillConvexPoly(
+        image,
+        np.array([[210, 310], [200, 330], [220, 330]], dtype=np.int32),
+        (0, 130, 255),
+    )
+
+    assert find_possible_cones(image, lane_edges=(257, 320, 386, 455)) == ()
+
+
+def test_finds_sparse_cone_coloring_after_resampling():
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    cv2.rectangle(image, (209, 266), (211, 282), (0, 130, 255), -1)
+    cv2.rectangle(image, (201, 282), (219, 285), (0, 130, 255), -1)
+
+    candidates = find_possible_cones(image, lane_edges=(257, 320, 386, 455))
+
+    assert len(candidates) == 1
+    assert candidates[0].lane == 1
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+def test_finds_filled_strip_segments_but_not_outlined_lane_hints(scale):
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    green = (90, 160, 50)
+    cv2.rectangle(image, (450, 280), (514, 290), green, -1)
+    cv2.rectangle(image, (800, 412), (864, 422), green, -1)
+    cv2.rectangle(image, (500, 346), (564, 356), green, 1)
+    cv2.putText(image, "LANE 2", (500, 342), cv2.FONT_HERSHEY_SIMPLEX, 0.3, green, 1)
+    cv2.rectangle(image, (450, 283), (454, 287), (255, 255, 255), -1)
+    if scale != 1:
+        image = cv2.resize(image, None, fx=scale, fy=scale)
+    edges = tuple(round(y * scale) for y in (257, 320, 386, 455))
+
+    strips = find_possible_surge_strips(image, lane_edges=edges)
+
+    assert [(item.kind, item.lane) for item in strips] == [
+        ("possible_surge_strip_segment", 1),
+        ("possible_surge_strip_segment", 3),
+    ]
+    assert strips[0].left_x == pytest.approx(450 * scale, abs=4)
+    assert strips[1].left_x == pytest.approx(800 * scale, abs=4)
+
+
+def test_strip_crossing_lane_boundary_is_not_assigned():
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    cv2.rectangle(image, (450, 315), (514, 325), (90, 160, 50), -1)
+
+    assert find_possible_surge_strips(image, lane_edges=(257, 320, 386, 455)) == ()
+
+
+@pytest.mark.parametrize(("font_scale", "thickness"), [(0.32, 2), (0.38, 1)])
+def test_green_floating_text_is_not_a_strip(font_scale, thickness):
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    cv2.putText(
+        image, "+2% CHARGE", (300, 345), cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale, (90, 160, 50), thickness,
+    )
+
+    assert find_possible_surge_strips(image, lane_edges=(257, 320, 386, 455)) == ()
+
+
+def test_occluded_strip_is_not_reported_as_a_complete_segment():
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    cv2.rectangle(image, (450, 280), (514, 290), (90, 160, 50), -1)
+    cv2.rectangle(image, (470, 280), (494, 290), (70, 70, 70), -1)
+
+    assert find_possible_surge_strips(image, lane_edges=(257, 320, 386, 455)) == ()
+
+
+def draw_striped_barrier(image, x, y):
+    for dx, dy, end in [(0, 0, 15), (10, 4, 15), (20, 9, 10)]:
+        cv2.fillConvexPoly(
+            image,
+            np.array([
+                [x + dx, y + dy + 5], [x + dx + end - 4, y + dy],
+                [x + dx + end, y + dy + 2], [x + dx + 4, y + dy + 7],
+            ], dtype=np.int32),
+            (50, 200, 230),
+        )
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+def test_finds_possible_striped_barriers_at_different_scales(scale):
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    draw_striped_barrier(image, 200, 270)
+    draw_striped_barrier(image, 700, 402)
+    cv2.rectangle(image, (400, 340), (430, 355), (50, 200, 230), -1)
+    if scale != 1:
+        image = cv2.resize(image, None, fx=scale, fy=scale)
+    edges = tuple(round(y * scale) for y in (257, 320, 386, 455))
+
+    candidates = find_possible_barriers(image, lane_edges=edges)
+
+    assert [(item.kind, item.lane) for item in candidates] == [
+        ("possible_barrier", 1),
+        ("possible_barrier", 3),
+    ]
+    assert candidates[0].left_x == pytest.approx(200 * scale, abs=4)
+    assert candidates[1].left_x == pytest.approx(700 * scale, abs=4)
+
+
+def test_barrier_crossing_a_lane_boundary_is_not_assigned():
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    draw_striped_barrier(image, 200, 313)
+
+    assert find_possible_barriers(image, lane_edges=(257, 320, 386, 455)) == ()
+
+
+def test_possible_barriers_can_be_associated_between_synthetic_frames():
+    def barrier_image(x):
+        image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+        draw_striped_barrier(image, x, 270)
+        return image
+
+    edges = (257, 320, 386, 455)
+    previous = frame(
+        1_000_000_000, find_possible_barriers(barrier_image(200), lane_edges=edges),
+        width=1199, height=490,
+    )
+    current = frame(
+        1_050_000_000, find_possible_barriers(barrier_image(190), lane_edges=edges),
+        width=1199, height=490,
+    )
+
+    (estimate,) = associate(previous, current)
+
+    assert estimate.horizontal_speed_px_s == pytest.approx(-200)
+
+
+def test_strip_segments_can_be_associated_between_synthetic_frames():
+    def strip_image(x):
+        image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+        cv2.rectangle(image, (x, 280), (x + 64, 290), (90, 160, 50), -1)
+        return image
+
+    edges = (257, 320, 386, 455)
+    previous = frame(
+        1_000_000_000, find_possible_surge_strips(strip_image(450), lane_edges=edges),
+        width=1199, height=490,
+    )
+    current = frame(
+        1_050_000_000, find_possible_surge_strips(strip_image(440), lane_edges=edges),
+        width=1199, height=490,
+    )
+
+    (estimate,) = associate(previous, current)
+
+    assert estimate.horizontal_speed_px_s == pytest.approx(-200)
+
+
+@pytest.mark.parametrize(
+    ("image", "edges"),
+    [
+        (np.zeros((20, 20), dtype=np.uint8), (0, 5, 10, 20)),
+        (np.zeros((20, 20, 3), dtype=np.float32), (0, 5, 10, 20)),
+        (np.zeros((20, 20, 3), dtype=np.uint8), (0, 10, 5, 20)),
+        (np.zeros((20, 20, 3), dtype=np.uint8), (0, 5, 10, 21)),
+    ],
+)
+def test_rejects_invalid_images_and_lane_calibration(image, edges):
+    with pytest.raises(ValueError):
+        find_possible_cones(image, lane_edges=edges)
+    with pytest.raises(ValueError):
+        find_possible_surge_strips(image, lane_edges=edges)
+    with pytest.raises(ValueError):
+        find_possible_barriers(image, lane_edges=edges)

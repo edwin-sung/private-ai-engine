@@ -1,0 +1,358 @@
+# Formula E Racing Agent – Autonomous Learning & Optimisation
+
+An autonomous AI agent that learns to play the browser-based Formula E racing game at
+<https://game.agenticengineering.aveva.com/>.
+
+The agent interacts with the real game, learns the car configuration and track characteristics,
+optimises electric energy usage and develops a racing strategy through observation,
+experimentation and repeated races.
+
+> **Goal:** complete the full race distance specified by the game in the shortest possible time.
+> A fast run that crashes before the finish is **not** a successful result.
+>
+> **Working goal (confirmed by the owner on 26 Nov 2026):** reach the furthest distance on the game's route while
+> taking the least time. This is how the game's leaderboard ranks runs: furthest route distance first, with a
+> faster time breaking a tie. Runs in which the car is hit are not successful results. See
+> [Driving strategy](#driving-strategy).
+
+## Status
+
+The isolated Python package, local SQLite schema, preliminary disabled-by-default safety guard, and read-only
+catalogue command have been migrated to private-ai-engine and pass offline tests. The catalogue has not yet
+been checked against the live game from this repository. Complete track perception, native window-focus checks, per-run
+consent and driving are not implemented. No automated race-control input has been sent; live driving remains gated on
+organiser permission and explicit owner enablement. See the
+[feature specification](../specs/001-formula-e-racing-agent/spec.md),
+[technical plan](../specs/001-formula-e-racing-agent/plan.md), and
+[developer quickstart](../specs/001-formula-e-racing-agent/quickstart.md).
+
+The capture foundation includes a newest-frame buffer that rejects frames aged 100 ms or more when supplied a
+verified monotonic capture time, plus a scaled track crop. A separate CDP screencast source provides
+observation-only frames and has been tested on an isolated synthetic Edge page. It exposes receipt time and the
+optional CDP swap timestamp, not a verified capture age. It is not integrated into the CLI or an autoplay loop
+and cannot authorize driving until capture freshness is independently verified.
+
+Local storage supports setup-evaluation records and individual fitted/candidate measurements, but does not yet
+capture Garage measurements, separate development previews, produce recommendations or verify restoration.
+
+An offline-tested HUD reader recognizes the documented charge/power, velocity and run-time formats, visible
+status indicators and pause/result/finish overlays. It does not infer a running state from HUD values. Live
+comparison, route position, result telemetry and image-only fallback are not yet implemented or verified; the
+reader is not connected to the CLI or driving loop.
+
+An offline-tested motion helper can associate unambiguous, caller-supplied detections across two fresh,
+same-sized frames and estimate horizontal speed and time to align with the player's front x-coordinate. It does
+not establish capture freshness, predict collisions or authorize control. An experimental image heuristic
+identifies possible cones, striped barriers and visible surge-strip segments using manually calibrated lane boundaries. It is not
+complete: missing candidates do not mean the road is clear, and no driving decisions use it. It matched 17
+hand-marked cones in six selected clips from the calibration run. In nine selected clips from that run, it
+matched four unobscured strips, missed one obscured strip, and produced no candidates in four no-strip/hint
+frames. In eight selected clips from that run, seven hand-marked striped barriers matched with no extra
+candidates. Results were the same for resized copies; these are calibration samples, not independent accuracy
+measurements, and broader accuracy remains unmeasured.
+Use the offline `inspect-frame` command described in the
+[developer quickstart](../specs/001-formula-e-racing-agent/quickstart.md) to inspect a local track crop without
+connecting to the game.
+
+The live game was probed read-only on 26 Nov 2026: its rules, on-screen readings, frame-capture rates and
+leaderboard, plus one run driven by the owner. The [research notes](../specs/001-formula-e-racing-agent/research.md)
+hold the details. No automated input has been sent to the game: automated play waits until the game's organisers confirm
+that it is permitted.
+
+## Objectives
+
+1. **Understand the car** – investigate the garage/configuration area: components, specifications, current levels and upgrade options.
+2. **Optimise performance** – find which parameters most affect speed, acceleration, handling, energy consumption and race time.
+3. **Understand energy management** – learn how electric energy is consumed, recovered and balanced over a race.
+4. **Understand the track** – recognise obstacles, road features, opportunities and advantageous sections.
+5. **Optimise racing strategy** – finish the full distance as fast as possible without crashes, delays or wasted energy.
+
+## Learning the car configuration
+
+The planned agent will explore every available car aspect, its specifications, current level, available
+upgrades, performance implications and any dependencies between settings. Each experiment records:
+
+- initial car specifications and selected component levels
+- selected energy-management options
+- race distance completed and total race time
+- energy consumption
+- crashes or failed attempts
+
+Successful configurations are retained; combinations that performed poorly are not retested unless further
+experimentation is justified. The aim is the best combination of setup **and** energy management for the whole
+race, not maximum speed at every moment.
+
+In the live game, development levels cost budget earned from real Agentic Engineering usage, so they are the
+owner's decision. The agent experiments only with the free, reversible setup (power delivery, aerodynamics, tyres
+and chassis) and never spends budget.
+
+## Learning the race environment
+
+The agent starts with screen capture and computer vision. Where the game exposes reliable state through the
+browser it may use that as an additional observation source, but it must retain the ability to interpret the game
+visually so it does not depend on one implementation of the game.
+
+The live game shows its readings (charge, speed, distance, status chips) as page text and draws the road on a
+canvas; see [Planned game observation](#planned-game-observation). Reaching the game needs the owner's
+AVEVA sign-in; if sign-in or authentication fails, follow
+[Game access and authentication](#game-access-and-authentication).
+
+It should learn to identify:
+
+- the three racing lanes and the player's position
+- other vehicles, obstacles and hazards (types, lanes, approach speed, danger distance)
+- road markings, features and changing road conditions
+- distance travelled, remaining distance, speed and energy level
+- which road features or lanes are genuinely beneficial (measured, not assumed)
+
+Objects are tracked across frames to estimate movement and predict collisions. The agent plans several seconds
+ahead rather than reacting only to the current screen.
+
+## Autonomous driving
+
+The game is controlled by keyboard. The agent must be able to:
+
+- switch between the three lanes
+- jump over obstacles where appropriate
+- hold a safe racing line and avoid collisions
+- select actions from predicted obstacles and available opportunities
+
+In the live game, W or Up and S or Down change lane, and Space jumps (Space also starts a run). The agent sends
+keys only while a run is in progress, never on the result screen (where Space starts another scored run), and
+only after the game's organisers confirm that automated play is permitted.
+
+## Roadmap
+
+| Stage | Name | Deliverable |
+|-------|------|-------------|
+| 1 | Game understanding | Structured description of the game, configuration options and mechanics |
+| 2 | Car configuration learning | Car configuration knowledge base and an initial optimised setup |
+| 3 | Visual recognition | Vision system that can describe the current racing situation |
+| 4 | Autonomous driving | Agent that completes autonomous racing attempts with a simple strategy |
+| 5 | Reinforcement learning | Agent that improves its driving decisions through experience |
+| 6 | Full race optimisation | Best combined setup, energy strategy and driving behaviour |
+
+Reinforcement-learning technique (Q-learning, deep RL or PPO) is chosen based on the complexity of the game and
+the quality of the available observations.
+
+## Performance measurement
+
+The primary metric is **total race time for a completed full-distance race**. Few cars can reach the finish yet,
+so results are ranked as the game's leaderboard ranks them: the furthest verified distance first, then the
+shorter run time. For runs that reach Cambridge, this is the total race time. Supporting metrics:
+
+| Metric | Purpose |
+|--------|---------|
+| Total race time | Primary optimisation objective once the car reaches Cambridge; breaks ties between equal distances |
+| Race completion | How the run ended: reached Cambridge, ran out of charge, or ended after a hit |
+| Distance travelled | The verified distance; the first ranking measure until the car reaches Cambridge |
+| Average speed | Measures overall pace |
+| Energy consumed / remaining | Measures energy efficiency and strategy; includes charge at route stops such as Dover |
+| Number of collisions | Hits taken; the target is zero |
+| Number of lane changes | Evaluates driving efficiency |
+| Successful obstacle avoidance | Measures obstacle handling |
+| Slipstream and surge strips | Share of time drafting, strips taken versus seen, and best chain |
+| Car configuration | Connects setup to performance |
+
+Attempts are classified as *fast but unsuccessful*, *successful but inefficient*, or *successful and optimised*,
+and the best successful race is always recorded. Only clean runs (verified by the game, car never hit) can be
+successful; the [data model](../specs/001-formula-e-racing-agent/data-model.md) gives the exact rules.
+
+## Experience database
+
+The planned SQLite records cover experiments and races:
+
+- **Car configurations** – identifier, development levels and setup choices, energy settings, date
+- **Race results** – race and configuration identifiers, distance, how the run ended, whether the game verified it, time, average speed, energy, hits taken, the game's run telemetry, final state
+- **Driving decisions** – game state, lane, nearby obstacles, opportunities, tactic, selected action, outcome, reward/penalty
+- **Road features** – kind, lane and route distance of surge strips, slipstream trails and hazards, and their measured effect; used to test whether layouts repeat between runs
+- **Learning history** – training runs, policy/model version, average and best verified result, clean-run rate, trend over time
+
+## Technical architecture
+
+Initial implementation in Python. The live probe changed several of the brief's proposals; the
+[technical plan](../specs/001-formula-e-racing-agent/plan.md) has the reasons.
+
+| Component | Proposed technology | Planned for v1 |
+|-----------|---------------------|----------------|
+| Browser interaction | Playwright / browser automation | Playwright for Python, attached over CDP to the owner's dedicated Edge |
+| Screen capture | MSS | CDP screencast of the page, cropped to the track; MSS is not needed |
+| Game readings | – | HUD, status chips and result screen read as page text |
+| Image processing | OpenCV | OpenCV and NumPy |
+| Keyboard control | PyAutoGUI or browser input | Playwright keyboard input, after automation permission |
+| Learning engine | PyTorch | Rule-based driver first; PyTorch deferred |
+| Reinforcement learning | Stable-Baselines3 / PPO | Deferred until reset and repeatability can be measured |
+| Experience database | SQLite | SQLite (Python standard library) |
+| Data analysis | Pandas | Not needed for v1 |
+| Monitoring dashboard | Streamlit | Formatted command-line report; dashboard deferred |
+
+## Read-only catalogue command
+
+After starting the dedicated Edge session and completing sign-in yourself, run this from the
+`FormulaERacingAgent` directory:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent catalogue
+```
+
+The command attaches to the local Edge debugging endpoint, reads rendered page text, and prints a filtered
+catalogue of recognized screens, controls, route facts, and car options. It saves that catalogue to
+`%LOCALAPPDATA%\FormulaERacingAgent\agent.sqlite3`. It does not enter credentials, send game input, or store
+leaderboard driver names. On an authentication or access error it stops and asks the owner to resolve sign-in
+manually; follow [Game access and authentication](#game-access-and-authentication).
+
+To collect another screen, select it yourself and run `catalogue --append <catalogue_id>` using the ID from the
+previous output. This saves a new combined catalogue without changing the prior snapshot. Repeat with the new ID.
+The output lists categories with no recognized facts under `unobserved_categories`; an empty list does not mean
+that a category is complete. The catalogue recognizes selected navigation labels, route facts including the race
+HUD's route length, and the guide's lane/jump mappings and distance-first goal when matching text is visible.
+On the Setup screen it records recognized displayed selections, not every collapsed dropdown option, and lists
+categories not recorded in `unobserved_setup_categories`. A displayed selection may be an unsaved candidate,
+not the fitted setup. Combined facts may be historical and do not establish the current configuration.
+The catalogue does not yet extract component levels, full option descriptions or the complete scoring rules,
+and its command output has not yet been compared with the live game in this repository.
+
+A supervised UI inspection confirmed the Garage Performance and Setup tabs and the first two guide screens.
+It did not change the setup, purchase development or start a race. This partial walkthrough is not the
+catalogue-to-game comparison required for T011.
+
+## Design principles
+
+- **Learn before optimising** – understand the game and car before complex optimisation.
+- **Experiment systematically** – change parameters in a controlled way so effects can be measured.
+- **Measure actual performance** – never assume a configuration or strategy helps without testing it.
+- **Learn from failure** – every collision or unsuccessful race is data.
+- **Consider the complete race** – optimise the whole distance, not individual sections.
+- **Balance speed and energy** – a fast start is not necessarily the fastest overall race.
+- **Preserve successful discoveries** – store configurations and strategies that work.
+- **Improve continuously** – use history to guide future experiments.
+
+## Success criteria
+
+The finished system can visit and understand the configuration interface, read car specifications, learn how
+upgrades affect performance, optimise energy usage, observe the racing environment, recognise obstacles and
+rewarding road features, drive autonomously by keyboard, learn from hundreds of attempts, and improve both car
+setup and driving strategy.
+
+Success is the **fastest verified completion of the full race distance**, not the longest survival time. Until
+the car can reach Cambridge, progress is measured the way the leaderboard ranks runs: the furthest verified
+distance, then the shorter time. Runs in which the car is hit never count as successes.
+
+## Game rules (observed 26 Nov 2026)
+
+Read from the game's own text and one run driven by the owner. Details are in the
+[research notes](../specs/001-formula-e-racing-agent/research.md).
+
+- **Route**: 1,480 game-km from Milan to Cambridge with 9 stops; the Dover stop is at 1,240 km.
+- **Ranking**: the leaderboard ranks each driver's best eligible run by the furthest route distance, and a faster
+  time breaks a tie. Results span the whole season, and there are season prizes.
+- **Every run counts**: the game registers each run with its server, then verifies and saves it ("Run verified
+  and saved").
+- **Charge**: at 0 % the car rolls to a stop and the run ends. Surge strips recharge the car only when it drives
+  over them on the ground. Strips taken in a row build a chain that boosts each charge, and jumping over a strip
+  counts as a miss and breaks the chain. Downhill sections recover charge.
+- **Slipstream**: following a car in the same lane, with the car's nose on the blue strip behind it, uses less
+  charge (DRAFTING shows). There is no tow in the last car length behind the other car.
+- **Hits**: a hit uses a spare hit, costs about 5 % charge and about 100 km/h, and resets the chain. With no
+  spare hit left, the next hit ends the run. A stock car has no spare hits.
+- **Jumps**: a jump clears static objects and sometimes cars; a clean jump over a car shows VAULTED and gives a
+  small charge bonus.
+- **Garage**: development levels (Pace, Range, Regen, Slipstream, Resilience) are bought with budget. Setup is
+  free and reversible: power delivery, aerodynamics, and tyres and chassis, each with the game's own measurements.
+
+## Driving strategy
+
+The owner's driving guidance (26 Nov 2026) is the starting strategy. The agent measures each tactic before relying
+on it:
+
+1. **Never take a hit.** A run with a hit is abandoned. When automated runs are enabled, the agent uses the game's
+   "Restart run" control only after its behaviour is verified; otherwise it stops sending input and asks the owner
+   to end the run. If the result screen already shows, it sends no input there.
+2. **Ride the trails.** Spend as much time as possible in other cars' slipstream: nose on the blue strip, but out
+   of the last car length.
+3. **Wait in the next strip's lane.** Learn where green surge strips come and be in that lane early. The agent
+   first checks whether layouts repeat between runs.
+4. **Trail, then change lane late and quickly**, so the car drives over the whole strip.
+5. **Adapt lane changes to the setup.** If the setup minimises tow drag, jump more while changing lanes;
+   otherwise tow more. The agent compares both for each aerodynamics option; the mapping of "tow drag" to the
+   options still needs confirmation. Never jump over a surge strip.
+
+Leaderboard benchmarks, read on 26 Nov 2026 (numbers only; no driver names are recorded):
+
+| Benchmark | Distance | Time |
+|-----------|----------|------|
+| 1st of 647, the only finisher | 1,480 km | 143.0 s |
+| Fastest listed run at 1,400 km or more (9th; not a finish) | 1,475.538 km | 140.1 s |
+| 10th | 1,475.378 km | 160.6 s |
+| 13th | 1,212.081 km | 96.9 s |
+| Owner's best (16th) | 1,206.305 km | 94.5 s |
+
+Places 13 to 25 all stopped short of Dover, between 1,197.691 and 1,212.081 km. Targets, in order:
+
+1. Pass Dover (1,240 km).
+2. Reach the top 10 (at least 1,475.378 km).
+3. Reach Cambridge.
+4. Beat 143.0 s.
+
+These are snapshot benchmarks, not guaranteed future ranks or theoretical performance limits. The 140.1 s run
+did not finish; 143.0 s is the observed full-route benchmark. The board shows current development, not the setup
+or development used for the run, and does not establish whether a run was hit-free. Test driving and free setup
+first; the development required to finish remains unverified.
+
+## Planned game observation
+
+The following describes the planned perception and control pipeline, not the current catalogue implementation:
+
+- **Readings as page text**: the HUD (charge, power, speed, run time, distance, route position), the status chips
+  (for example DRAFTING, SPARE HIT, LOW CHARGE), the pause panel and the result screen are ordinary page text. The
+  agent reads them about every 100 ms, without OCR.
+- **Motion from a screencast**: the road, cars, obstacles, slipstream trails and surge strips are drawn on a
+  canvas. The agent reads them from a screencast of the page (84 to 93 frames per second), cropped to the track.
+  At 300 km/h an object takes about 1.9 s to move from the right edge to the player's car.
+- **Tracking and prediction**: objects are matched from frame to frame in each lane. Their screen speed is
+  calibrated against the speed shown in the HUD, which gives the time until each object reaches the player's car,
+  several seconds ahead.
+- **Stop conditions**: the agent acts only on frames under 100 ms old while the HUD is updating. It stops on a
+  pause, on the result screen or when frames stop arriving.
+- **Attach side effect**: while Playwright is attached, the page reports itself visible and focused even when its
+  window is covered, so the game keeps running. Keep the window visible so the owner can watch, and disclose this
+  effect to the organisers.
+- **No game internals**: the agent never reads, patches or calls the game's code or APIs. It uses only what the
+  page shows.
+
+## Game access and authentication
+
+The game is hosted at <https://game.agenticengineering.aveva.com/> and may redirect to AVEVA Microsoft Entra
+sign-in. Browser access to the site is not confirmed until the game itself loads; a successful network
+connection or seeing the sign-in page is not enough. The owner starts a dedicated Microsoft Edge profile with a
+local debugging port (launch command in the [quickstart](../specs/001-formula-e-racing-agent/quickstart.md)), and
+the agent attaches to it.
+
+If the browser lands on a sign-in page or reports an authentication error:
+
+1. Stop automated game interaction and report that authentication is required. Do not retry credentials, automate
+   sign-in or MFA, store credentials, or attempt to bypass the identity provider.
+2. Open the game in the dedicated Microsoft Edge profile and ask the project owner to sign in through the normal
+   AVEVA flow, completing any MFA or security prompts themselves.
+3. After the owner confirms sign-in, revisit or refresh the game URL in that same browser profile. Confirm that the
+   game title and playable game interface load, rather than treating the identity-provider page as success.
+4. If the browser remains on sign-in or displays an error, report the visible error and stop. Ask the owner to
+   resolve account, MFA, access-policy or session issues with the appropriate AVEVA support channel; do not
+   circumvent access controls.
+5. Once access is restored, continue using the authenticated browser session. If the session expires, repeat this
+   owner-mediated sign-in process.
+
+Never put passwords, MFA codes, tokens or other authentication secrets in project files, logs or experiment
+records. The agent's ability to reach the game must be re-verified after a fresh browser profile or expired
+session. Close the dedicated Edge when finished, because any local process can use its debugging port.
+
+## Troubleshooting
+
+| Symptom | Cause and action |
+|---------|------------------|
+| The game shows "Start your run" and nothing moves | The game never starts a run by itself. Start it yourself; the agent starts runs only when automated runs are enabled. |
+| The game stops moving when its window is covered | Without an attached Playwright session, a covered Edge window pauses the game. Keep the window visible. |
+| A sign-in page or an authentication error appears | Follow [Game access and authentication](#game-access-and-authentication). |
+| Sign-in stops at "Let's keep your account secure" | Microsoft Entra needs MFA set-up. The owner completes it, then continues in the dedicated Edge profile. |
+| The agent cannot connect to `127.0.0.1:9222` | Edge was started without the debugging port, or the dedicated profile was already open when the launch command ran (Edge then ignores the port). Close every window of the dedicated profile and relaunch it with the quickstart command. |
+| The result screen says "or press space to retry" | Space starts another scored run. Press it only if you want another run; the agent never sends input on this screen. |

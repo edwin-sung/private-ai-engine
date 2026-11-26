@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import sqlite3
+from os import PathLike, fspath
+from pathlib import Path
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS game_catalogues (
+    catalogue_id TEXT PRIMARY KEY,
+    observed_at TEXT NOT NULL,
+    game_version TEXT,
+    screens_json TEXT NOT NULL,
+    controls_json TEXT NOT NULL,
+    race_rules_json TEXT NOT NULL,
+    car_options_json TEXT NOT NULL,
+    leaderboard_benchmarks_json TEXT,
+    evidence_ref TEXT
+);
+
+CREATE TABLE IF NOT EXISTS car_configurations (
+    configuration_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    component_settings_json TEXT NOT NULL,
+    energy_settings_json TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('baseline', 'manual', 'experiment')),
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS setup_evaluations (
+    evaluation_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    original_configuration_id TEXT NOT NULL
+        REFERENCES car_configurations(configuration_id),
+    status TEXT NOT NULL CHECK (
+        status IN ('planned', 'running', 'completed', 'interrupted', 'invalid')
+    ),
+    combinations_expected INTEGER NOT NULL CHECK (
+        typeof(combinations_expected) = 'integer' AND combinations_expected > 0
+    ),
+    combinations_observed INTEGER NOT NULL CHECK (
+        typeof(combinations_observed) = 'integer'
+        AND combinations_observed BETWEEN 0 AND combinations_expected
+    ),
+    restoration_verified INTEGER NOT NULL CHECK (restoration_verified IN (0, 1)),
+    invalid_reason TEXT,
+    CHECK (status != 'completed' OR ended_at IS NOT NULL),
+    CHECK (status NOT IN ('interrupted', 'invalid') OR
+        (invalid_reason IS NOT NULL AND length(trim(invalid_reason)) > 0)),
+    CHECK (ended_at IS NULL OR ended_at >= started_at)
+);
+
+CREATE TABLE IF NOT EXISTS setup_measurements (
+    measurement_id TEXT PRIMARY KEY,
+    evaluation_id TEXT NOT NULL REFERENCES setup_evaluations(evaluation_id),
+    configuration_id TEXT NOT NULL REFERENCES car_configurations(configuration_id),
+    observed_at TEXT NOT NULL,
+    test_name TEXT NOT NULL,
+    value REAL NOT NULL CHECK (
+        value BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308
+    ),
+    unit TEXT,
+    category TEXT NOT NULL CHECK (
+        category IN ('acceleration', 'cruise', 'tow', 'strip', 'impact', 'other')
+    ),
+    setup_role TEXT NOT NULL CHECK (setup_role IN ('fitted', 'candidate')),
+    description TEXT,
+    evidence_ref TEXT
+);
+
+CREATE INDEX IF NOT EXISTS ix_setup_measurements_evaluation
+    ON setup_measurements(evaluation_id, observed_at, measurement_id);
+
+CREATE TABLE IF NOT EXISTS policy_versions (
+    policy_version_id TEXT PRIMARY KEY,
+    version TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    parent_version_id TEXT REFERENCES policy_versions(policy_version_id),
+    method TEXT NOT NULL,
+    training_runs INTEGER NOT NULL DEFAULT 0 CHECK (training_runs >= 0),
+    best_verified_distance REAL CHECK (
+        best_verified_distance IS NULL OR best_verified_distance >= 0
+    ),
+    best_verified_seconds REAL CHECK (
+        best_verified_seconds IS NULL OR best_verified_seconds > 0
+    ),
+    average_verified_distance REAL CHECK (
+        average_verified_distance IS NULL OR average_verified_distance >= 0
+    ),
+    average_finish_seconds REAL CHECK (
+        average_finish_seconds IS NULL OR average_finish_seconds > 0
+    ),
+    clean_run_rate REAL CHECK (
+        clean_run_rate IS NULL OR clean_run_rate BETWEEN 0 AND 1
+    ),
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS experiments (
+    experiment_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    baseline_configuration_id TEXT NOT NULL
+        REFERENCES car_configurations(configuration_id),
+    changed_parameters_json TEXT NOT NULL,
+    policy_version_id TEXT REFERENCES policy_versions(policy_version_id),
+    status TEXT NOT NULL CHECK (status IN ('planned', 'running', 'completed', 'invalid')),
+    rationale TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS races (
+    race_id TEXT PRIMARY KEY,
+    experiment_id TEXT REFERENCES experiments(experiment_id),
+    configuration_id TEXT NOT NULL REFERENCES car_configurations(configuration_id),
+    policy_version_id TEXT REFERENCES policy_versions(policy_version_id),
+    started_at TEXT,
+    ended_at TEXT,
+    status TEXT NOT NULL DEFAULT 'running'
+        CHECK (status IN ('running', 'ended', 'interrupted', 'invalid')),
+    end_reason TEXT CHECK (
+        end_reason IS NULL OR end_reason IN
+            ('reached_cambridge', 'charge_empty', 'ended_after_hit')
+    ),
+    game_verified INTEGER NOT NULL DEFAULT 0 CHECK (game_verified IN (0, 1)),
+    distance_completed REAL CHECK (
+        distance_completed IS NULL OR distance_completed >= 0
+    ),
+    target_distance REAL NOT NULL CHECK (target_distance > 0),
+    duration_seconds REAL CHECK (
+        duration_seconds IS NULL OR duration_seconds > 0
+    ),
+    average_speed REAL CHECK (average_speed IS NULL OR average_speed >= 0),
+    energy_used REAL CHECK (energy_used IS NULL OR energy_used >= 0),
+    hits_taken INTEGER CHECK (hits_taken IS NULL OR hits_taken >= 0),
+    lane_changes INTEGER NOT NULL DEFAULT 0 CHECK (lane_changes >= 0),
+    successful_avoidances INTEGER NOT NULL DEFAULT 0
+        CHECK (successful_avoidances >= 0),
+    drafting_share REAL CHECK (
+        drafting_share IS NULL OR drafting_share BETWEEN 0 AND 1
+    ),
+    stop_splits_json TEXT,
+    run_telemetry_json TEXT,
+    final_state_json TEXT,
+    finish_evidence_ref TEXT,
+    classification TEXT CHECK (
+        classification IS NULL OR classification IN
+            ('fast_unsuccessful', 'successful_inefficient', 'successful_optimised')
+    ),
+    invalid_reason TEXT,
+    CHECK (
+        status != 'ended' OR (
+            ended_at IS NOT NULL AND end_reason IS NOT NULL
+            AND distance_completed IS NOT NULL
+            AND duration_seconds IS NOT NULL
+        )
+    ),
+    CHECK (
+        end_reason != 'reached_cambridge' OR (
+            distance_completed IS NOT NULL
+            AND distance_completed >= target_distance
+        )
+    ),
+    CHECK (started_at IS NULL OR ended_at IS NULL OR ended_at >= started_at)
+);
+
+CREATE TABLE IF NOT EXISTS driving_decisions (
+    decision_id TEXT PRIMARY KEY,
+    race_id TEXT NOT NULL REFERENCES races(race_id),
+    observed_at TEXT NOT NULL,
+    frame_age_ms REAL NOT NULL CHECK (frame_age_ms >= 0),
+    state_json TEXT NOT NULL,
+    tactic TEXT NOT NULL CHECK (
+        tactic IN (
+            'avoid', 'ride_trail', 'wait_for_strip', 'late_lane_change',
+            'jump_lane_change', 'tow_lane_change', 'abandon_after_hit', 'none'
+        )
+    ),
+    action_json TEXT NOT NULL,
+    rationale TEXT,
+    outcome_json TEXT,
+    reward REAL,
+    latency_ms REAL CHECK (latency_ms IS NULL OR latency_ms >= 0),
+    evidence_ref TEXT
+);
+
+CREATE TABLE IF NOT EXISTS road_feature_observations (
+    observation_id TEXT PRIMARY KEY,
+    race_id TEXT NOT NULL REFERENCES races(race_id),
+    decision_id TEXT REFERENCES driving_decisions(decision_id),
+    kind TEXT NOT NULL CHECK (
+        kind IN (
+            'surge_strip', 'slipstream_trail', 'car', 'static_obstacle',
+            'downhill', 'lane_hint'
+        )
+    ),
+    route_distance REAL NOT NULL CHECK (route_distance >= 0),
+    lane INTEGER CHECK (lane IS NULL OR lane BETWEEN 1 AND 3),
+    coverage TEXT CHECK (
+        coverage IS NULL OR coverage IN ('whole', 'partial', 'missed', 'jumped')
+    ),
+    distance_interval_json TEXT,
+    speed_effect REAL,
+    energy_effect REAL,
+    time_effect REAL,
+    evidence_ref TEXT
+);
+
+CREATE INDEX IF NOT EXISTS ix_races_configuration_id
+    ON races(configuration_id);
+CREATE INDEX IF NOT EXISTS ix_decisions_race_observed
+    ON driving_decisions(race_id, observed_at);
+CREATE INDEX IF NOT EXISTS ix_road_features_race_distance
+    ON road_feature_observations(race_id, route_distance);
+"""
+
+
+def initialize_database(connection: sqlite3.Connection) -> None:
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.executescript(_SCHEMA)
+    connection.commit()
+
+
+def open_database(path: str | PathLike[str]) -> sqlite3.Connection:
+    database_path = fspath(path)
+    if database_path != ":memory:":
+        Path(database_path).parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(database_path)
+    connection.row_factory = sqlite3.Row
+    initialize_database(connection)
+    return connection
