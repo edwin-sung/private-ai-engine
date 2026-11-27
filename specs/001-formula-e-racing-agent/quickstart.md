@@ -43,7 +43,8 @@ checked with mocks and an isolated synthetic Edge page, not with the live catalo
 The CDP screencast source is currently observation-only and is not exposed by the CLI. Its receipt time and
 optional frame-swap timestamp do not establish capture age; synthetic Edge frames sometimes reported swap
 timestamps ahead of the local wall clock. Do not use these observations to authorize driving. Track geometry
-and viewport scaling must also be verified by the caller.
+and viewport scaling must also be verified by the caller. A decoded frame dimension change fails the source
+closed even across restart; unchanged dimensions alone do not verify geometry.
 
 The partial HUD reader recognizes documented charge/power, velocity, run-time and paired route-distance text formats and visible
 status and pause/result/finish indicators. Missing or conflicting values remain unknown; it does not identify a
@@ -52,8 +53,9 @@ charge and distance text alone do not prove a running race. The offline-tested r
 result panel; an observed verification message is not proof of association with a recorded race. Image-only fallback,
 route-stop position and live HUD/result comparison remain outstanding. Neither reader is exposed by the CLI.
 The result parser also recognizes the specifically observed "Battery empty in Calais" heading with the 0%
-explanation as charge-empty evidence, separately from verification and hits. Other endings remain unknown;
-the observation does not classify or update a saved race.
+explanation as charge-empty evidence, and the observed "Wrecked at sea, Calais to Dover" floating-cargo
+collision as a hit-ending. These are separate from verification and the telemetry hit count. Other endings
+remain unknown; the observation does not classify or update a saved race.
 
 Setup evaluation, individual measurement and recommendation records can be persisted locally. A verified
 recommendation requires a clean game-verified race for the same configuration, but this alone does not establish
@@ -213,7 +215,8 @@ or unsupported snapshots rather than silently dropping them. The samples can ove
 and conditions; a chronological listing does not establish a trend or learning. Policy metadata is current.
 
 The motion-association helper currently operates only on caller-supplied detections and capture timestamps. It
-reports ambiguous matches as unknown and rejects stale or geometrically inconsistent frames. A horizontal
+distinguishes matched, unmatched and ambiguous associations, leaves ambiguous motion unknown and rejects stale
+or geometrically inconsistent frames. These labels are not calibrated recognition confidence. A horizontal
 front-alignment estimate is not a collision prediction, and timestamps supplied by the observation-only
 screencast have not been verified for control. Experimental heuristics find possible cones, tyre stacks, striped barriers and
 visible surge-strip segments when supplied calibrated lane boundaries, but cannot establish that an empty lane is safe.
@@ -349,6 +352,8 @@ independence and is not whole-moment SC-003 accuracy, SC-010 throughput, or evid
 The offline avoid-first planner requires explicit lane-clearance, safe-entry, collision and jump evidence, as well
 as measured maneuver times. These inputs are not provided by the experimental detectors; do not connect its
 decisions to game input without independently validated perception, timing and all control safeguards.
+The recorded-consent wrapper accounts for elapsed safety-check time in the supplied frame age, but does not
+verify that age or the capture timestamp, and its checks are not atomic with input.
 An offline lifecycle applies the caller-supplied guard before planning and latches a stop on denial, unknown
 planning facts, interruption or evaluation error. It is not a continuous monitor and does not send keys or
 verify consent, focus or freshness. An optional offline wrapper records successfully evaluated steps as proposals,
@@ -361,7 +366,10 @@ stops that boundary; later safe-looking inputs cannot resume it. This does not r
 new run, and the boundary is not a continuous monitor and has no live keyboard adapter.
 An offline sequential wrapper combines that boundary with recorded run consent and a native-window probe.
 On a detected safety denial, safety-read failure or explicit stop it revokes consent before attempting key
-release, then records the release. Cleanup failures are reported and can be retried. Focus is only checked at
+release, then records the release. Its optional, one-time window activation verifies recorded consent before
+and after the request, and stops on denial or withdrawal. The consent prompt names the run and controls and
+warns that Space starts a scored run and must not be pressed on the result screen. Cleanup failures are
+reported and can be retried. Focus is only checked at
 call time, other safety facts remain caller-supplied, and
 there is no atomic focus/consent-to-input guarantee, continuous monitor or live keyboard adapter. It must not
 be used to authorize driving.

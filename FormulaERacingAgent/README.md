@@ -33,13 +33,16 @@ The capture foundation includes a newest-frame buffer that rejects frames aged 1
 verified monotonic capture time, plus a scaled track crop. A separate CDP screencast source provides
 observation-only frames and has been tested on an isolated synthetic Edge page. It exposes receipt time and the
 optional CDP swap timestamp, not a verified capture age. It is not integrated into the CLI or an autoplay loop
-and cannot authorize driving until capture freshness is independently verified.
+and cannot authorize driving until capture freshness is independently verified. It fails closed if decoded frame
+dimensions change during the source's lifetime, but unchanged dimensions do not establish unchanged viewport
+or track geometry; callers must verify those separately.
 
 The offline run guard requires caller-supplied foreground, run-consent and capture-freshness assertions. It
 does not independently verify them, revoke consent or release keys; it is not connected to game control.
 A separate Windows native identity probe and activation request have mocked tests but have not been validated
 against or bound to the game window. Activation checks identity before requesting foreground and checks it again
-afterwards; neither check is atomic with activation or a later action, and neither can authorize driving.
+afterwards. The activation helper requires an explicit authorization argument, not a verified consent record;
+neither check is atomic with activation or a later action, and neither can authorize driving.
 An offline consent helper can save a run- and window-bound confirmation before returning a mocked grant, and
 revoke it before recording a release. A failed release write leaves the in-memory grant revoked and can be
 retried. Persisted records are audit evidence, not reusable grants. The database timestamp safeguards require
@@ -53,6 +56,13 @@ An additional mockable sequential wrapper combines the recorded grant, a native-
 boundary. On a detected safety denial, safety-read failure or explicit stop it revokes the grant before
 attempting key release, then records the release. Failed cleanup and recording are reported and can be retried.
 An invalid stop reason also triggers a safety stop and is reported as an error.
+Its activation request checks the matching recorded grant before and after the focus request, stops on denial
+or withdrawal, and cannot be repeated or used to reacquire focus after input begins. These checks are sequential,
+not atomic with the native request.
+The wrapper reads caller-supplied safety facts before checking foreground identity and rechecking recorded consent, and
+conservatively adds the elapsed safety-check time to a valid supplied frame age. A backwards clock fails closed.
+This only accounts for elapsed time since the check began; it does not verify the supplied age, capture time,
+or freshness after the check.
 It checks focus only at the time of each call,
 relies on caller-supplied screen, freshness and other safety facts, and cannot guarantee atomic focus or consent
 checks before a key press. It has no continuous monitoring or live keyboard adapter and must not authorize driving.
@@ -134,13 +144,16 @@ distance and average full-route finish time; missing results remain unknown. Sam
 route targets or have incomparable conditions, so the timeline does not establish a performance trend.
 
 An offline-tested HUD reader recognizes the documented charge/power, velocity, run-time and paired route-distance
-formats, visible status indicators and pause/result/finish overlays. It does not infer a running state from HUD values. Live
+formats, visible status indicators and pause/result/finish overlays. If any visible indicator has blank text, the
+indicator set is unknown rather than incomplete. It does not infer a running state from HUD values. Live
 comparison, route-stop position and image-only fallback are not yet implemented or verified. A separate offline-tested
 reader parses the observed result panel's verification message and telemetry only while the panel is visible; missing
 or ambiguous values stay unknown. A verification message is not proof that the result belongs to a recorded race.
 It also recognizes the specifically observed "Battery empty in Calais" result and 0% explanation as
-charge-empty evidence, separately from verification and hit count. Other endings remain unknown, and the
-observation does not classify or update a saved race.
+charge-empty evidence, and the observed "Wrecked at sea, Calais to Dover" floating-cargo collision as a
+hit-ending. These are separate from verification and the telemetry hit count. Other endings remain unknown,
+and the observation does not classify or update a saved race. The observed "Wrecked in Calais" result for
+a traffic-cone collision is also recognized as a hit-ending.
 Neither reader is connected to the CLI or driving loop.
 
 An isolated avoid-first planner has synthetic tests for lane, collision and jump forecasts. It cannot infer safe
@@ -148,11 +161,22 @@ lanes from missing detections and is not connected to the game or keyboard; its 
 maneuver durations have not been verified.
 
 An offline-tested motion helper can associate unambiguous, caller-supplied detections across two fresh,
-same-sized frames and estimate horizontal speed and time to align with the player's front x-coordinate. It does
+same-sized frames and estimate horizontal speed and time to align with the player's front x-coordinate. It labels
+associations as matched, unmatched or ambiguous; these labels are not calibrated recognition confidence. It does
 not establish capture freshness, predict collisions or authorize control. An experimental image heuristic
 identifies possible cones, tyre stacks, striped barriers and visible surge-strip segments using manually calibrated lane boundaries. It is not
-complete: missing candidates do not mean the road is clear, and no driving decisions use it. It matched 17
-hand-marked cones in six selected clips from the calibration run. In nine selected clips from that run, it
+complete: missing candidates do not mean the road is clear, and no driving decisions use it. An earlier cone
+threshold matched 17 hand-marked cones in six selected clips from the calibration run. On nine selected crops
+from a different owner-supplied recording, the earlier threshold missed all 22 approximately marked cones;
+at saturation 80, it matched 18 and missed four. At saturation 70, it matched all 22, and matched 25 approximately
+marked cones in nine additional regularly spaced frames from that recording, with no extra or ambiguous
+candidates in either sample at a same-lane horizontal overlap threshold of 0.3. These small, same-recording
+samples were used to select the threshold; they are not independent validation.
+On 12 separately selected frames from the earlier run, the current detector matched 26 of 28 approximately
+marked cones, missed two including one partly obscured by the car, and produced no extra or ambiguous
+candidates at the same overlap threshold. One frame had no marked cones. Other frames from that run informed
+earlier detector tuning, so this is not an independent run-level validation.
+In nine selected clips from the earlier run, it
 matched four unobscured strips, missed one obscured strip, and produced no candidates in four no-strip/hint
 frames. In eight selected clips from that run, seven hand-marked striped barriers matched with no extra
 candidates. Results for those classes were the same for resized copies. On six selected tyre calibration clips

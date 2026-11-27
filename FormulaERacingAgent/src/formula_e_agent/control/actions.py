@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import math
 import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -8,7 +10,14 @@ from typing import Literal, Protocol
 
 from formula_e_agent.control.owner_consent import ConsentResult, release_recorded_run_consent
 from formula_e_agent.control.run_guard import RunSafetyContext, SafetyDecision, assess_run_safety
-from formula_e_agent.control.window_focus import WindowIdentity, WindowProbe, verify_foreground_window
+from formula_e_agent.control.window_focus import (
+    WindowActivationProbe,
+    WindowFocusCheck,
+    WindowIdentity,
+    WindowProbe,
+    request_foreground_activation,
+    verify_foreground_window,
+)
 from formula_e_agent.persistence.repository import ControlConfirmation, load_control_confirmation
 
 
@@ -133,6 +142,8 @@ class RecordedGuardedInput:
         self._read_safety = read_safety
         self._wall_clock = wall_clock
         self._release_done = False
+        self._activation_attempted = False
+        self._input_started = False
         try:
             confirmation = self._load_confirmation()
         except BaseException:
@@ -159,12 +170,32 @@ class RecordedGuardedInput:
 
     def _read_verified_safety(self) -> RunSafetyContext:
         try:
+            started_ns = time.monotonic_ns()
+            supplied = self._read_safety()
             confirmation = self._load_confirmation()
             if confirmation.release_reason is not None:
                 self._grant.release_if_active(confirmation.release_reason)
             focus = verify_foreground_window(self._probe, self._window)
+            confirmation = self._load_confirmation()
+            if confirmation.release_reason is not None:
+                self._grant.release_if_active(confirmation.release_reason)
+            checked_ns = time.monotonic_ns()
+            if (
+                type(started_ns) is not int or started_ns < 0
+                or type(checked_ns) is not int or checked_ns < started_ns
+            ):
+                raise ValueError("Safety clock is invalid or moved backwards.")
+            frame_age = supplied.frame_age_ms
+            if (
+                not isinstance(frame_age, bool)
+                and isinstance(frame_age, (int, float))
+                and math.isfinite(frame_age)
+                and frame_age >= 0
+            ):
+                frame_age += (checked_ns - started_ns) / 1_000_000
             context = replace(
-                self._read_safety(),
+                supplied,
+                frame_age_ms=frame_age,
                 native_foreground_verified=focus.verified,
                 run_consent_active=(
                     confirmation.released_at is None
@@ -210,7 +241,46 @@ class RecordedGuardedInput:
             self._record_stop("safety_stop")
         return decision
 
+    def _recorded_consent_active(self) -> bool:
+        confirmation = self._load_confirmation()
+        if confirmation.release_reason is not None:
+            self._grant.release_if_active(confirmation.release_reason)
+        return confirmation.released_at is None and self._grant.recorded_for(
+            self._confirmation_id, self._run_id, self._window
+        )
+
+    def activate_window(self, probe: WindowActivationProbe) -> WindowFocusCheck:
+        """Request one initial activation while the recorded run grant remains active."""
+        try:
+            if self._activation_attempted or self._input_started:
+                result = WindowFocusCheck(False, "Window activation is no longer available.")
+            elif probe is not self._probe:
+                result = WindowFocusCheck(False, "Activation probe does not match the control probe.")
+            else:
+                self._activation_attempted = True
+                if not self._recorded_consent_active():
+                    result = WindowFocusCheck(False, "Recorded run consent is no longer active.")
+                else:
+                    result = request_foreground_activation(probe, self._window, authorized=True)
+                    if result.verified:
+                        if not self._recorded_consent_active():
+                            result = WindowFocusCheck(False, "Recorded run consent was withdrawn.")
+                        else:
+                            result = verify_foreground_window(probe, self._window)
+        except BaseException as error:
+            try:
+                self.stop("safety_stop")
+            except BaseException as stop_error:
+                raise BaseExceptionGroup(
+                    "Window activation and safety stop both failed.", [error, stop_error]
+                ) from None
+            raise
+        if not result.verified:
+            self.stop("safety_stop")
+        return result
+
     def hold(self, action: Literal["lane_up", "lane_down", "jump"]) -> SafetyDecision:
+        self._input_started = True
         try:
             decision = self._input.hold(action)
         except BaseException as error:

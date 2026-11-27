@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import uuid4
 
 from formula_e_agent.capture.frame_source import FrameUnavailableError
@@ -92,6 +92,7 @@ class MotionEstimate:
     previous: TrackDetection | None
     horizontal_speed_px_s: float | None
     seconds_until_front_alignment: float | None
+    association_status: Literal["matched", "unmatched", "ambiguous", "unknown"] = "unknown"
 
 
 def _validate_detection_frame(frame: DetectionFrame) -> None:
@@ -172,14 +173,17 @@ def associate_detections(
     elapsed_s = (current.captured_at_ns - previous.captured_at_ns) / 1_000_000_000
     results: list[MotionEstimate] = []
     for new, matches in zip(current.detections, candidates):
+        if not matches:
+            results.append(MotionEstimate(new, None, None, None, "unmatched"))
+            continue
         if len(matches) != 1 or previous_candidate_counts[matches[0]] != 1:
-            results.append(MotionEstimate(new, None, None, None))
+            results.append(MotionEstimate(new, None, None, None, "ambiguous"))
             continue
         old = previous.detections[matches[0]]
         speed = (new.left_x - old.left_x) / elapsed_s
         gap = new.left_x - player_front_x
         alignment = gap / -speed if gap > 0 and speed < 0 else None
-        results.append(MotionEstimate(new, old, speed, alignment))
+        results.append(MotionEstimate(new, old, speed, alignment, "matched"))
     return tuple(results)
 
 

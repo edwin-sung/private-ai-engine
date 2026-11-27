@@ -40,6 +40,10 @@ class WindowProbe(Protocol):
     def process_executable(self, process_id: int) -> str: ...
 
 
+class WindowActivationProbe(WindowProbe, Protocol):
+    def activate_window(self, handle: int) -> bool: ...
+
+
 class WindowsWindowProbe:
     def __init__(self) -> None:
         if os.name != "nt":
@@ -49,6 +53,8 @@ class WindowsWindowProbe:
         self._dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
         self._user32.GetForegroundWindow.argtypes = []
         self._user32.GetForegroundWindow.restype = wintypes.HWND
+        self._user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        self._user32.SetForegroundWindow.restype = wintypes.BOOL
         self._user32.IsWindow.argtypes = [wintypes.HWND]
         self._user32.IsWindow.restype = wintypes.BOOL
         self._user32.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -78,6 +84,9 @@ class WindowsWindowProbe:
 
     def foreground_window(self) -> int:
         return self._user32.GetForegroundWindow() or 0
+
+    def activate_window(self, handle: int) -> bool:
+        return bool(self._user32.SetForegroundWindow(handle))
 
     def is_window(self, handle: int) -> bool:
         return bool(self._user32.IsWindow(handle))
@@ -135,12 +144,13 @@ def is_valid_window_identity(expected: WindowIdentity) -> bool:
     )
 
 
-def verify_foreground_window(probe: WindowProbe, expected: WindowIdentity) -> WindowFocusCheck:
-    """Verify a pinned native identity at this instant; this does not activate a window."""
+def _verify_window(
+    probe: WindowProbe, expected: WindowIdentity, *, require_foreground: bool
+) -> WindowFocusCheck:
     if not is_valid_window_identity(expected):
         return WindowFocusCheck(False, "Expected window identity is incomplete or invalid.")
     try:
-        if probe.foreground_window() != expected.handle:
+        if require_foreground and probe.foreground_window() != expected.handle:
             return WindowFocusCheck(False, "Expected window is not in the foreground.")
         if probe.is_window(expected.handle) is not True:
             return WindowFocusCheck(False, "Expected window is no longer valid.")
@@ -160,7 +170,7 @@ def verify_foreground_window(probe: WindowProbe, expected: WindowIdentity) -> Wi
         ):
             return WindowFocusCheck(False, "Browser executable does not match the expected path.")
         if (
-            probe.foreground_window() != expected.handle
+            (require_foreground and probe.foreground_window() != expected.handle)
             or probe.is_window(expected.handle) is not True
             or probe.is_window_visible(expected.handle) is not True
             or probe.is_window_minimized(expected.handle) is not False
@@ -171,4 +181,30 @@ def verify_foreground_window(probe: WindowProbe, expected: WindowIdentity) -> Wi
             return WindowFocusCheck(False, "Window identity or foreground changed during verification.")
     except OSError as error:
         return WindowFocusCheck(False, f"Native window verification failed: {error}")
-    return WindowFocusCheck(True, "Native window identity is currently in the foreground.")
+    reason = (
+        "Native window identity is currently in the foreground."
+        if require_foreground else "Native window identity verified."
+    )
+    return WindowFocusCheck(True, reason)
+
+
+def verify_foreground_window(probe: WindowProbe, expected: WindowIdentity) -> WindowFocusCheck:
+    """Verify a pinned native identity at this instant; this does not activate a window."""
+    return _verify_window(probe, expected, require_foreground=True)
+
+
+def request_foreground_activation(
+    probe: WindowActivationProbe, expected: WindowIdentity, *, authorized: bool = False
+) -> WindowFocusCheck:
+    """Request activation of an explicitly authorized, pinned native window."""
+    if authorized is not True:
+        return WindowFocusCheck(False, "Window activation has not been authorized.")
+    identity = _verify_window(probe, expected, require_foreground=False)
+    if not identity.verified:
+        return identity
+    try:
+        if probe.activate_window(expected.handle) is not True:
+            return WindowFocusCheck(False, "Windows denied the foreground activation request.")
+    except OSError as error:
+        return WindowFocusCheck(False, f"Native window activation failed: {error}")
+    return verify_foreground_window(probe, expected)

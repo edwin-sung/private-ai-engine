@@ -177,29 +177,35 @@ stale-frame rejection, unknown readings and measured perception rate.
 acknowledgements are tested offline and on an isolated synthetic Edge page. CDP swap timestamps were sometimes
 ahead of the local wall clock, so observations expose receipt time and the optional swap timestamp without
 claiming a capture age. Capture-clock validation, integration, and a trustworthy under-100-ms control gate
-remain open; the stream must not be used to authorize driving.
+remain open; the stream must not be used to authorize driving. A decoded frame dimension change fails the
+source closed, including across restart, but equal dimensions do not establish unchanged viewport or track geometry.
 
 **Partial T022/T026**: Offline tests and a synthetic Edge page cover observed charge/power, velocity and run-time
-text formats, visible status indicators, and pause/result/finish overlays. The observed paired distance/route-total
+text formats, visible status indicators, and pause/result/finish overlays. A blank visible indicator leaves the
+indicator set unknown; hidden blank indicators do not. The observed paired distance/route-total
 text format is also parsed offline; conflicting pairs remain unknown. The result reader parses the observed
 verification and telemetry formats from the visible result panel; duplicates, malformed values and conflicting
 verification remain unknown. It does not bind results to a race. Conflicting or unavailable readings remain
 unknown. The specific observed "Battery empty in Calais" heading and 0% explanation yield charge-empty
-evidence even with a hit or pending verification; other endings remain unknown. This was checked against
-the permitted recorded result text and does not classify or update a race. An unrecognized screen is never
+evidence even with a hit or pending verification. This was checked against
+the permitted recorded result text. The visible "Wrecked at sea, Calais to Dover" floating-cargo collision
+is also recognized as a hit-ending, without inventing its telemetry hit count; other endings remain unknown. These observations do not
+classify or update a race. The observed "Wrecked in Calais" traffic-cone collision is likewise recognized as a
+hit-ending without inventing a hit count; conflicting recognized endings remain unknown. An unrecognized screen is never
 classified as running. Live HUD/result comparison, route position,
 image-only fallback and the remaining screen tests are not implemented or verified.
 
 **Partial T023/T028**: Offline tests cover associating caller-supplied detections by kind, lane and bounded
 displacement, reporting ambiguous matches as unknown, and estimating horizontal motion and time to the player's
-front-x alignment for approaching objects. The calculation rejects changed frame geometry and timestamps at least
+front-x alignment for approaching objects. Results distinguish matched, unmatched and ambiguous associations;
+these labels do not measure detection accuracy or calibrated confidence. The calculation rejects changed frame geometry and timestamps at least
 100 ms old. It does not verify capture timestamps, estimate collision likelihood or establish observation
 confidence, and is not connected to driving.
 
 **Partial T023/T027**: Experimental image heuristics report possible cones, tyre stacks, striped barriers and visible surge-strip segments
 using caller-calibrated lane boundaries; an empty result does not mean the road is clear. Synthetic tests cover
-scaling, lane boundaries, invalid inputs, green text/hints and association with the motion helper. On six selected
-track clips from the same owner-driven run used for calibration, 17 hand-marked cones matched with no extra
+scaling, lane boundaries, invalid inputs, green text/hints and association with the motion helper. With the earlier
+cone threshold, on six selected track clips from the same owner-driven run used for calibration, 17 hand-marked cones matched with no extra
 candidates, both at original size and after resizing. On nine selected clips from that run, four unobscured
 strips matched, one obscured strip was missed, and four no-strip/hint frames produced no candidates, at both
 sizes. Seven hand-marked striped barriers in eight selected calibration clips matched with no extra candidates
@@ -209,6 +215,16 @@ A two-threshold heuristic matched 13 of 13 marked stacks at original size and af
 extra or ambiguous candidates in those clips or five selected no-tyre clips. These are not independent accuracy
 measurements, and they do not establish safe recognition. A further selected frame from the same run had five
 marked stacks: all five matched at original size and three after resizing, with no extra or ambiguous candidates.
+On nine selected track crops from a different owner-supplied gameplay recording, the earlier cone saturation
+threshold matched none of 22 approximately hand-marked cones. Lowering the threshold to 80 matched 18,
+missed four and produced no extra or ambiguous candidates. At saturation 70, all 22 matched; in nine additional
+regularly spaced frames from that recording, all 25 approximately marked cones matched, also with no extra or
+ambiguous candidates. These use a same-lane horizontal overlap threshold of 0.3. Both samples informed tuning;
+they are not independent validation and do not establish accuracy or a safe lane.
+With the current detector and same overlap threshold, 12 separately selected frames from the earlier run
+produced 26 matches, two misses (one partly obscured by the car), and no extra or ambiguous candidates for 28
+approximately marked cones; one frame had no marked cones. Other frames from that run informed earlier tuning,
+so this is not an independent run-level validation or whole-moment SC-003 measurement.
 The offline `inspect-player` command searches a caller-supplied same-scale template and reports bounded,
 suppressed appearance candidates without claiming player identity or lane. Given caller-supplied lane edges,
 it additionally maps a single non-truncated reported match wholly contained in a lane to a candidate lane;
@@ -268,7 +284,7 @@ explicit consent, fresh frames, input mapping, immediate stop and key release, a
 
 ### Tests
 
-- [ ] T030 [P] [US4] Write failing tests for native foreground activation and window/process identity, including denied activation and focus loss, in `FormulaERacingAgent/tests/unit/test_window_focus.py`.
+- [X] T030 [P] [US4] Write failing tests for native foreground activation and window/process identity, including denied activation and focus loss, in `FormulaERacingAgent/tests/unit/test_window_focus.py`.
 - [X] T031 [P] [US4] Write failing tests for run-scoped owner consent naming the window and Up/Down/Space, denial, dismissal, timeout and revocation in `FormulaERacingAgent/tests/unit/test_owner_consent.py`.
 - [X] T032 [P] [US4] Write failing tests for guarded key mapping, held-key release, stale frames and no input on pause or result screens in `FormulaERacingAgent/tests/unit/test_actions.py`.
 - [X] T033 [P] [US4] Write failing tests for predicted lane/jump choices, obstacle avoidance and unsafe adjacent lanes in `FormulaERacingAgent/tests/unit/test_planner.py`.
@@ -286,22 +302,31 @@ explicit consent, fresh frames, input mapping, immediate stop and key release, a
 
 **Checkpoint**: Offline control remains disabled by default; live claims require T041's external prerequisites and
 observations. Every run requires new consent.
-The owner reported that automated keyboard play is permitted, but supplied an owner confirmation rather than an
-independently verifiable organiser reference. This statement does not satisfy the remaining perception, timing,
-window-identity or per-run consent gates and has not enabled driving.
+The owner reported that automated keyboard play is permitted; no organiser reference is recorded here. This
+statement does not satisfy the remaining perception, timing, window-identity or per-run consent gates and has
+not enabled driving.
 
 **Partial T037**: The offline guard now additionally requires explicit caller-supplied native-foreground,
 run-scoped-consent and capture-freshness assertions. These booleans do not themselves verify the native window,
 obtain or revoke consent, prove capture time, or release keys. A separate sequential mock integration checks
 recorded consent and native identity, but the other assertions remain caller-supplied.
 
-**Partial T030/T035**: A Windows native probe and mocked identity checks fail closed on foreground, handle,
+**T030 and partial T035**: A Windows native probe and mocked identity checks fail closed on foreground, handle,
 process, executable path, title, visibility, minimized or cloaked state; identity is rechecked before returning.
-Process-image lookup was also checked against the local Python process. The probe has not been validated on the
-game window, bound to the game tab, or used to activate a window. A mockable sequential wrapper uses the probe
-with the guard; a successful check is only a snapshot and cannot alone authorize a subsequent key press.
+An activation request requires a caller-supplied authorization assertion and rechecks the pinned identity before
+and after the native call. This assertion is not a recorded grant. Process-image lookup was also checked against
+the local Python process. The probe and activation have not been validated on the game window or bound to the game
+tab. A mockable sequential wrapper uses the probe with the guard; a successful check is only a snapshot and cannot
+alone authorize a subsequent key press. The wrapper's optional activation requires its matching recorded grant,
+rechecks consent after activation, revokes on denial or withdrawal, and refuses repeated requests or refocusing
+after input begins. These checks are not atomic and the wrapper is not connected to the game.
+The wrapper reads supplied safety facts before verifying foreground identity and rechecking recorded consent. It adds
+the safety-check duration to a valid supplied frame age and stops on a backwards monotonic clock. This prevents
+the check itself from hiding an already-stale reading, but cannot verify the supplied age or capture time, track
+time after the check, or make the checks atomic with input.
 
-**T031 and partial T036**: A mockable consent request names the run, window and Up/Down/Space controls, accepts only
+**T031 and partial T036**: A mockable consent request names the run, window and Up/Down/Space controls, warns
+about scored starts and result-screen Space, accepts only
 an explicit affirmative response before the deadline, binds the grant to the run and full window identity, and
 supports one-way release. An offline wrapper persists confirmation before returning a grant and revokes before
 recording a release; failed release writes are explicit and retryable without reactivating the grant. Timestamp

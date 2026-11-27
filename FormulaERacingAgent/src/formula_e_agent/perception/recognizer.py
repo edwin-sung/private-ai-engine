@@ -166,7 +166,7 @@ def find_possible_cones(
     """
     hsv, normalized_edges = _track_hsv(image, lane_edges)
     width = image.shape[1]
-    mask = cv2.inRange(hsv, (4, 120, 110), (25, 255, 255))
+    mask = cv2.inRange(hsv, (4, 70, 110), (25, 255, 255))
     mask = cv2.morphologyEx(
         mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 5))
     )

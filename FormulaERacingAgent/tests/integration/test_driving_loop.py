@@ -5,6 +5,7 @@ import sqlite3
 import pytest
 
 from formula_e_agent.control.run_guard import RunSafetyContext
+from formula_e_agent.control import actions
 from formula_e_agent.control.actions import RecordedGuardedInput
 from formula_e_agent.control.owner_consent import (
     release_recorded_run_consent,
@@ -41,6 +42,19 @@ OBSERVATION = PlannerObservation(
 
 class MockWindow:
     foreground = 100
+
+    def __init__(self):
+        self.activation_calls = []
+        self.activation_allowed = True
+        self.on_activation = None
+
+    def activate_window(self, handle):
+        self.activation_calls.append(handle)
+        if self.on_activation is not None:
+            self.on_activation()
+        if self.activation_allowed:
+            self.foreground = handle
+        return self.activation_allowed
 
     def foreground_window(self):
         return self.foreground
@@ -116,6 +130,86 @@ def test_recorded_guard_revokes_and_records_consent_on_focus_loss(recorded_contr
     assert keyboard.events == [("down", "Up"), ("up", "Up")]
 
 
+def test_recorded_guard_activates_only_once_before_control(recorded_control):
+    database, confirmation, keyboard, probe, control = recorded_control
+    probe.foreground = 101
+    assert control.activate_window(probe).verified
+    assert probe.activation_calls == [100]
+    assert control.hold("lane_up").allowed
+    assert not control.activate_window(probe).verified
+    assert probe.activation_calls == [100]
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_recorded_guard_denied_activation_revokes_consent(recorded_control):
+    database, confirmation, keyboard, probe, control = recorded_control
+    probe.foreground = 101
+    probe.activation_allowed = False
+    assert not control.activate_window(probe).verified
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    assert not control.hold("lane_up").allowed
+    assert keyboard.events == []
+
+
+def test_recorded_guard_rechecks_consent_after_activation(recorded_control):
+    database, confirmation, keyboard, probe, control = recorded_control
+    probe.foreground = 101
+    probe.on_activation = lambda: release_recorded_run_consent(
+        database, confirmation, "owner_withdrew",
+        wall_clock=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc),
+    )
+    assert not control.activate_window(probe).verified
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "owner_withdrew"
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "owner_withdrew"
+    assert not control.hold("lane_up").allowed
+    assert keyboard.events == []
+
+
+def test_recorded_guard_does_not_activate_after_consent_is_withdrawn(recorded_control):
+    database, confirmation, keyboard, probe, control = recorded_control
+    release_recorded_run_consent(
+        database, confirmation, "owner_withdrew",
+        wall_clock=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc),
+    )
+    assert not control.activate_window(probe).verified
+    assert probe.activation_calls == []
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "owner_withdrew"
+    assert keyboard.events == []
+
+
+def test_recorded_guard_revokes_consent_when_activation_raises(recorded_control):
+    database, confirmation, keyboard, probe, control = recorded_control
+
+    def fail_activation():
+        raise RuntimeError("activation failed")
+
+    probe.on_activation = fail_activation
+    with pytest.raises(RuntimeError, match="activation failed"):
+        control.activate_window(probe)
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    assert not control.hold("lane_up").allowed
+    assert keyboard.events == []
+
+
+def test_recorded_guard_rejects_an_unrelated_activation_probe(recorded_control):
+    _, confirmation, keyboard, _, control = recorded_control
+    other = MockWindow()
+    assert not control.activate_window(other).verified
+    assert other.activation_calls == []
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert keyboard.events == []
+
+
 def test_recorded_guard_detects_owner_withdrawal_and_releases_keys(recorded_control):
     database, confirmation, keyboard, _, control = recorded_control
     assert control.hold("lane_up").allowed
@@ -167,6 +261,108 @@ def test_recorded_guard_honors_a_release_already_saved_in_the_database(recorded_
     assert confirmation.grant is not None
     assert confirmation.grant.release_reason == "owner_withdrew"
     assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_recorded_guard_detects_focus_loss_during_safety_read(recorded_control):
+    database, confirmation, keyboard, probe, control = recorded_control
+
+    def lose_focus():
+        probe.foreground = 101
+        return SAFE
+
+    control._read_safety = lose_focus
+    assert not control.hold("jump").allowed
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    assert keyboard.events == []
+
+
+def test_recorded_guard_detects_recorded_withdrawal_during_safety_read(recorded_control):
+    database, confirmation, keyboard, _, control = recorded_control
+    assert confirmation.confirmation_id is not None
+
+    def withdraw():
+        release_control_confirmation(
+            database, confirmation.confirmation_id, "2026-11-27T00:00:00+00:00", "owner_withdrew"
+        )
+        return SAFE
+
+    control._read_safety = withdraw
+    assert not control.hold("jump").allowed
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "owner_withdrew"
+    assert keyboard.events == []
+
+
+def test_recorded_guard_detects_withdrawal_during_window_verification(recorded_control):
+    database, confirmation, keyboard, probe, control = recorded_control
+    assert confirmation.confirmation_id is not None
+    process_executable = probe.process_executable
+
+    def withdraw_during_verification(process_id):
+        release_control_confirmation(
+            database, confirmation.confirmation_id, "2026-11-27T00:00:00+00:00", "owner_withdrew"
+        )
+        return process_executable(process_id)
+
+    probe.process_executable = withdraw_during_verification
+    assert not control.hold("jump").allowed
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "owner_withdrew"
+    assert keyboard.events == []
+
+
+@pytest.mark.parametrize(("elapsed_ns", "allowed"), [(89_000_000, True), (90_000_000, False)])
+def test_recorded_guard_accounts_for_safety_check_time(recorded_control, monkeypatch, elapsed_ns, allowed):
+    database, confirmation, keyboard, _, control = recorded_control
+    clock_values = iter((1_000_000_000, 1_000_000_000 + elapsed_ns))
+    monkeypatch.setattr(actions.time, "monotonic_ns", lambda: next(clock_values))
+
+    decision = control.hold("jump")
+
+    assert decision.allowed is allowed
+    assert keyboard.events == ([("down", "Space")] if allowed else [])
+    if not allowed:
+        assert confirmation.grant is not None
+        assert confirmation.grant.release_reason == "safety_stop"
+        assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+
+
+def test_recorded_guard_stops_on_backwards_safety_clock(recorded_control, monkeypatch):
+    _, confirmation, keyboard, _, control = recorded_control
+    clock_values = iter((1_000_000_000, 999_999_999))
+    monkeypatch.setattr(actions.time, "monotonic_ns", lambda: next(clock_values))
+
+    with pytest.raises(ValueError, match="clock"):
+        control.hold("jump")
+
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert keyboard.events == []
+
+
+def test_slow_safety_check_revokes_consent_and_releases_held_key(recorded_control, monkeypatch):
+    database, confirmation, keyboard, _, control = recorded_control
+    assert control.hold("lane_up").allowed
+    clock_values = iter((1_000_000_000, 1_090_000_000))
+    monkeypatch.setattr(actions.time, "monotonic_ns", lambda: next(clock_values))
+
+    assert not control.refresh().allowed
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_elapsed_time_does_not_make_an_invalid_frame_age_valid(recorded_control, monkeypatch):
+    _, _, keyboard, _, control = recorded_control
+    control._read_safety = lambda: replace(SAFE, frame_age_ms=-1)
+    clock_values = iter((1_000_000_000, 1_010_000_000))
+    monkeypatch.setattr(actions.time, "monotonic_ns", lambda: next(clock_values))
+
+    assert not control.hold("jump").allowed
+    assert keyboard.events == []
 
 
 def test_recorded_guard_revokes_grant_if_database_was_released_before_construction(recorded_control):

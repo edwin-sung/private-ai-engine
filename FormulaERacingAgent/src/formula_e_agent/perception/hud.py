@@ -37,7 +37,7 @@ class ResultTelemetry:
 class ResultObservation:
     verification: Literal["verified", "pending", "unknown"]
     telemetry: ResultTelemetry
-    observed_end_reason: Literal["charge_empty"] | None = None
+    observed_end_reason: Literal["charge_empty", "ended_after_hit"] | None = None
 
 
 class _Locator(Protocol):
@@ -140,7 +140,7 @@ def _result_verification(text: str) -> Literal["verified", "pending", "unknown"]
 
 def _observed_end_reason(
     text: str, verification: Literal["verified", "pending", "unknown"]
-) -> Literal["charge_empty"] | None:
+) -> Literal["charge_empty", "ended_after_hit"] | None:
     if verification == "unknown":
         return None
     prefix = (
@@ -149,15 +149,30 @@ def _observed_end_reason(
         else "verifying... your previous leaderboard result stays unchanged until acceptance."
     )
     normalized = " ".join(text.casefold().split())
+    wrecked_headings = ("wrecked at sea, calais to dover", "wrecked in calais")
     heading = "battery empty in calais"
     detail = "battery empty (0%). the car rolled to a halt."
     remainder = normalized[len(prefix):].lstrip() if normalized.startswith(prefix) else ""
     if (
         normalized.count("battery empty") == 2
+        and not any(wrecked in normalized for wrecked in wrecked_headings)
         and remainder.startswith(heading)
         and remainder[len(heading):].lstrip().startswith(detail)
     ):
         return "charge_empty"
+    if "battery empty" not in normalized and sum(
+        normalized.count(wrecked) for wrecked in wrecked_headings
+    ) == 1:
+        for heading, detail in (
+            (wrecked_headings[0], "collision with floating cargo used your last hit. 0% charge remained."),
+            (wrecked_headings[1], "collision with traffic cone used your last hit. 0% charge remained."),
+        ):
+            if (
+                normalized.count(detail) == 1
+                and remainder.startswith(heading)
+                and remainder[len(heading):].lstrip().startswith(detail)
+            ):
+                return "ended_after_hit"
     return None
 
 
@@ -263,10 +278,10 @@ def read_visible_hud(page: _VisiblePage) -> HudObservation:
         screen = GameScreen.UNKNOWN
 
     indicators = page.locator(_INDICATORS)
-    visible_indicators = tuple(
-        text
+    visible_texts = tuple(
+        item.inner_text().strip()
         for index in range(indicators.count())
         if (item := indicators.nth(index)).is_visible()
-        if (text := item.inner_text().strip())
     )
+    visible_indicators = visible_texts if all(visible_texts) else None
     return replace(observation, screen=screen, visible_indicators=visible_indicators)

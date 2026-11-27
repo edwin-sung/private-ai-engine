@@ -39,6 +39,8 @@ def test_confirmation_names_window_controls_and_run_and_is_bound_to_identity():
     assert not result.grant.active_for("run-2", window())
     assert not result.grant.active_for("run-1", WindowIdentity(101, 200, window().title, window().executable_path))
     assert all(text in prompts[0][0] for text in ("Agentic Engineering Grand Prix", "Up", "Down", "Space", "run-1"))
+    assert "starts a scored run" in prompts[0][0]
+    assert "never press Space on the result screen" in prompts[0][0]
     assert prompts[0][1] == 30
 
 

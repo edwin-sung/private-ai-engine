@@ -98,7 +98,8 @@ def request_run_consent(
         raise ValueError("Consent clock is invalid.")
     prompt = (
         f"Allow control of window '{window.title}' for run '{run_id}' only? "
-        "The agent may use Up and Down to change lanes and Space to jump."
+        "The agent may use Up and Down to change lanes and Space to jump. "
+        "Space also starts a scored run; the agent must never press Space on the result screen."
     )
     response = confirm(prompt, timeout_seconds)
     finished = clock()
