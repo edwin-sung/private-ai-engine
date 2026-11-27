@@ -39,11 +39,18 @@ game window. Its point-in-time result alone cannot authorize an action.
 An offline consent helper can save a run- and window-bound confirmation before returning a mocked grant, and
 revoke it before recording a release. A failed release write leaves the in-memory grant revoked and can be
 retried. Persisted records are audit evidence, not reusable grants. The database timestamp safeguards require
-connections initialized with the package's database helper. No real confirmation UI, focus-loss integration or
-automatic key release is connected yet.
+connections initialized with the package's database helper. No real confirmation UI is connected.
 An isolated mocked input boundary checks supplied safety state and releases tracked keys on failed checks; it
-reports both the original failure and any release failure, retaining uncertain releases for retry. It does not
-monitor focus or consent automatically and has no live keyboard adapter.
+reports both the original failure and any release failure, retaining uncertain releases for retry. A denied
+check, invalid action or input/release failure permanently stops that boundary, even if supplied state recovers.
+It does not revoke consent, enforce a new run, monitor focus or consent automatically, or provide a live keyboard
+adapter.
+An additional mockable sequential wrapper combines the recorded grant, a native-window probe and the key
+boundary. On a detected safety denial, safety-read failure or explicit stop it revokes the grant before
+attempting key release, then records the release. Failed cleanup and recording are reported and can be retried.
+It checks focus only at the time of each call,
+relies on caller-supplied screen, freshness and other safety facts, and cannot guarantee atomic focus or consent
+checks before a key press. It has no continuous monitoring or live keyboard adapter and must not authorize driving.
 An offline lifecycle applies the guard before the avoid-first planner and permanently stops that simulated run
 after a denied check, unknown forecast, interruption or evaluation error. It only returns proposed decisions;
 it has no keyboard, game connection, continuous monitor or real consent integration.
@@ -70,8 +77,13 @@ Offline helpers enumerate caller-supplied free setup options and track observed 
 their measurements are complete. They also parse the three observed controlled-test formats, preserving raw
 text, unavailable values and caller-supplied preview status. A read-only table reader and atomic recorder have
 been tested on mocked data and a synthetic Edge page, not against the live Garage. No helper changes the game.
+The offline `setup-coverage` command compares recorded configuration choices against a caller-supplied option
+matrix and lists unmapped records. An observed combination has at least one measurement record, not necessarily
+complete, fitted or non-preview measurements.
 An injected setup-evaluation workflow has mocked tests for approval, restoration and cancellation, but has no
-live Garage adapter. Preview mode must not be used until its read-only behavior is independently verified.
+live Garage adapter. It refuses to restore when the observed setup differs from both its previous and in-flight
+candidate states; this check is not atomic and cannot detect changes away from and back to the same values.
+Preview mode must not be used until its read-only behavior is independently verified.
 An offline selector proposes one-variable setup changes and accepts explicit reasons to retest combinations the
 caller identifies as poor. A proposal can be recorded as a planned experiment after checking its values against
 the stored baseline setup, with its rationale and optional policy reference. This does not verify the baseline
@@ -146,18 +158,31 @@ The separate offline `inspect-player` command searches for a caller-supplied sam
 On six selected clips from the same run, a template taken from one of them and a caller-selected correlation
 threshold of 0.8 produced four player-looking matches and missed two, with no extra candidates. This is not an
 independent measurement; resizing both the clips and template produced the same counts. The tool cannot
-establish player identity, lane or safety.
+establish player identity, lane or safety. With caller-supplied lane edges, it also reports a possible lane
+only when one non-truncated appearance candidate lies wholly within a lane; this remains a hypothesis, not a
+verified player lane. In four selected clips from the same recording, it returned lane 3 for two clips,
+unknown for a lane-1-looking car whose template crossed the top boundary, and unknown for a car between
+lanes. The template and thresholds were chosen using this recording, not an independent sample.
+The offline `measure-player` command compares appearance candidates with caller-supplied player boxes using
+two-dimensional overlap. It reports missed and ambiguous annotations, false candidates and truncation without
+establishing identity, sample independence, perception accuracy or driving safety. Optional lane annotations
+also score candidate lanes as correct, incorrect or unknown without crediting a match to the wrong object.
 The offline `evaluate-perception` command scores caller-supplied annotated moments and observations, including
 unknowns, lane misses and false positives. It does not run the detectors or verify sample provenance and does
 not establish SC-003 or measure SC-010; see the quickstart for the input format.
 The separate `measure-detector` command runs one experimental detector on annotated local track crops and
 reports unique interval matches, misses, false positives and ambiguous matches. It does not establish
 whole-moment accuracy, sample independence, capture freshness or the perception update rate.
+The offline `benchmark-frame` command times repeated execution of the four experimental detectors on a single
+decoded image. Its processing rate excludes capture, decoding and the rest of perception and control; it does
+not establish SC-010 or authorize driving. Per-pass minimum, maximum and counts at or above 100 ms describe
+detector execution only, not the age of an observation used for an action.
 
 The live game was probed read-only on 26 Nov 2026: its rules, on-screen readings, frame-capture rates and
 leaderboard, plus one run driven by the owner. The [research notes](../specs/001-formula-e-racing-agent/research.md)
 hold the details. No automated input has been sent to the game: automated play waits until the game's organisers confirm
-that it is permitted.
+that it is permitted and the remaining technical and per-run safety gates are met. The owner has reported that
+automated keyboard play is permitted; an independent organiser reference has not been supplied.
 
 ## Objectives
 

@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Literal, Protocol
 
+from formula_e_agent.control.owner_consent import ConsentResult, release_recorded_run_consent
 from formula_e_agent.control.run_guard import RunSafetyContext, SafetyDecision, assess_run_safety
+from formula_e_agent.control.window_focus import WindowIdentity, WindowProbe, verify_foreground_window
+from formula_e_agent.persistence.repository import ControlConfirmation, load_control_confirmation
 
 
 class KeyboardBoundary(Protocol):
@@ -22,14 +28,20 @@ class GuardedInput:
         self._read_safety = read_safety
         self._held: set[str] = set()
         self._release_uncertain = False
+        self._stopped: SafetyDecision | None = None
 
     def refresh(self) -> SafetyDecision:
+        if self._stopped is not None:
+            self.release_all()
+            return self._stopped
         try:
             decision = assess_run_safety(self._read_safety())
         except BaseException as error:
+            self._stopped = SafetyDecision(False, "safety evaluation failed")
             self._release_after_failure(error)
             raise
         if not decision.allowed:
+            self._stopped = decision
             self.release_all()
         return decision
 
@@ -37,6 +49,8 @@ class GuardedInput:
         keys = {"lane_up": "Up", "lane_down": "Down", "jump": "Space"}
         if not isinstance(action, str) or action not in keys:
             error = ValueError("Unsupported driving action.")
+            if self._stopped is None:
+                self._stopped = SafetyDecision(False, "unsupported driving action")
             self._release_after_failure(error)
             raise error
         if self._release_uncertain:
@@ -56,6 +70,7 @@ class GuardedInput:
         try:
             self._keyboard.down(key)
         except BaseException as error:
+            self._stopped = SafetyDecision(False, "keyboard input failed")
             self._release_after_failure(error)
             raise
         return decision
@@ -68,6 +83,11 @@ class GuardedInput:
                 "Input operation and key release both failed.", [error, release_error]
             ) from None
 
+    def stop(self) -> None:
+        if self._stopped is None:
+            self._stopped = SafetyDecision(False, "control stopped")
+        self.release_all()
+
     def release_all(self) -> None:
         released = False
         try:
@@ -77,3 +97,143 @@ class GuardedInput:
             released = True
         finally:
             self._release_uncertain = not released
+            if not released and self._stopped is None:
+                self._stopped = SafetyDecision(False, "key release failed")
+
+
+class RecordedGuardedInput:
+    """Mockable sequential integration; it does not make live input safe."""
+
+    def __init__(
+        self,
+        keyboard: KeyboardBoundary,
+        *,
+        connection: sqlite3.Connection,
+        consent: ConsentResult,
+        run_id: str,
+        window: WindowIdentity,
+        probe: WindowProbe,
+        read_safety: Callable[[], RunSafetyContext],
+        wall_clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
+        grant = consent.grant
+        confirmation_id = consent.confirmation_id
+        if (
+            grant is None or confirmation_id is None
+            or not grant.recorded_for(confirmation_id, run_id, window)
+        ):
+            raise ValueError("An active recorded consent grant for this run and window is required.")
+        self._connection = connection
+        self._consent = consent
+        self._grant = grant
+        self._confirmation_id = confirmation_id
+        self._run_id = run_id
+        self._window = window
+        self._probe = probe
+        self._read_safety = read_safety
+        self._wall_clock = wall_clock
+        self._release_done = False
+        try:
+            confirmation = self._load_confirmation()
+        except BaseException:
+            grant.release_if_active("safety_stop")
+            raise
+        if confirmation.release_reason is not None:
+            grant.release_if_active(confirmation.release_reason)
+            raise ValueError("The recorded consent has already been released.")
+        self._input = GuardedInput(keyboard, read_safety=self._read_verified_safety)
+
+    def _load_confirmation(self) -> ControlConfirmation:
+        confirmation = load_control_confirmation(self._connection, self._confirmation_id)
+        if (
+            confirmation.run_id != self._run_id
+            or confirmation.window_handle != self._window.handle
+            or confirmation.process_id != self._window.process_id
+            or confirmation.window_title != self._window.title
+            or confirmation.executable_path != self._window.executable_path
+            or confirmation.permitted_keys != ("Up", "Down", "Space")
+            or (confirmation.released_at is None) != (confirmation.release_reason is None)
+        ):
+            raise ValueError("Recorded consent does not match the run and window.")
+        return confirmation
+
+    def _read_verified_safety(self) -> RunSafetyContext:
+        try:
+            confirmation = self._load_confirmation()
+            if confirmation.release_reason is not None:
+                self._grant.release_if_active(confirmation.release_reason)
+            focus = verify_foreground_window(self._probe, self._window)
+            context = replace(
+                self._read_safety(),
+                native_foreground_verified=focus.verified,
+                run_consent_active=(
+                    confirmation.released_at is None
+                    and self._grant.active_for(self._run_id, self._window)
+                ),
+            )
+            if not assess_run_safety(context).allowed:
+                self._grant.release_if_active("safety_stop")
+            return context
+        except BaseException:
+            self._grant.release_if_active("safety_stop")
+            raise
+
+    def _record_stop(self, reason: str) -> None:
+        if self._release_done:
+            return
+        actual_reason = self._grant.release_if_active(reason)
+        confirmation = self._load_confirmation()
+        if confirmation.released_at is not None:
+            if confirmation.release_reason != actual_reason:
+                raise ValueError("Recorded consent release does not match the in-memory grant.")
+        else:
+            release_recorded_run_consent(
+                self._connection, self._consent, actual_reason, wall_clock=self._wall_clock
+            )
+        self._release_done = True
+
+    def _record_after_failure(self, error: BaseException, reason: str) -> None:
+        try:
+            self._record_stop(reason)
+        except BaseException as record_error:
+            raise BaseExceptionGroup(
+                "Input operation and consent release recording both failed.", [error, record_error]
+            ) from None
+
+    def refresh(self) -> SafetyDecision:
+        try:
+            decision = self._input.refresh()
+        except BaseException as error:
+            self._record_after_failure(error, "safety_stop")
+            raise
+        if not decision.allowed:
+            self._record_stop("safety_stop")
+        return decision
+
+    def hold(self, action: Literal["lane_up", "lane_down", "jump"]) -> SafetyDecision:
+        try:
+            decision = self._input.hold(action)
+        except BaseException as error:
+            self._record_after_failure(error, "safety_stop")
+            raise
+        if not decision.allowed:
+            self._record_stop("safety_stop")
+        return decision
+
+    def release_all(self) -> None:
+        try:
+            self._input.release_all()
+        except BaseException as error:
+            self._record_after_failure(error, "safety_stop")
+            raise
+
+    def stop(self, reason: Literal["run_ended", "owner_withdrew", "safety_stop"]) -> None:
+        if reason not in ("run_ended", "owner_withdrew", "safety_stop"):
+            raise ValueError("Invalid control stop reason.")
+        self._grant.release_if_active(reason)
+        try:
+            self._input.stop()
+        except BaseException as error:
+            self._record_after_failure(error, reason)
+            raise
+        self._record_stop(reason)

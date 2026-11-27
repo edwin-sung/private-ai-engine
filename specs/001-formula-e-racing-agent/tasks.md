@@ -113,6 +113,9 @@ atomically, while unknown cells are reported to the caller. Tests cover the thre
 fitted/candidate and caller-supplied development-preview provenance, units and unknown formats. A seen
 configuration is not proof that its measurements are complete. Preview status is stored but must be supplied
 by the caller. No setup selection or changes are implemented.
+The offline `setup-coverage` command maps measurement-linked configurations to a caller-supplied option matrix,
+reports recorded and unobserved combinations, and identifies configurations with missing or out-of-matrix
+choices. A mapped record may be incomplete or an unfitted preview; the matrix itself is not game-verified.
 
 **Partial T013/T019/T021**: An offline Pareto comparison and `compare-setups` CLI expose controlled-test
 trade-offs, exclusions and recorded evaluation coverage. They require the original and each compared
@@ -123,7 +126,8 @@ produce a verified race recommendation or measure tow, strip, impact or lane-cha
 **Partial T014/T018**: An injected, mocked setup-evaluation workflow checks the original and selected candidates,
 requires explicit approval before temporary saved changes, and verifies restoration even after failures or
 cancellation. Unexpected changes outside its expected state stop evaluation without deliberately overwriting
-them. The preview-only mode requires independently verified read-only preview behavior, which is not yet
+them, including unexpected states during a failed or mismatched candidate apply. The check is not atomic and
+cannot detect changes away from and back to the same values. The preview-only mode requires independently verified read-only preview behavior, which is not yet
 established. No live adapter or CLI is connected, and persistence and real Garage restoration remain unverified.
 
 **Partial T015/T020**: An offline selector enumerates one-dimension changes from caller-supplied free options and
@@ -204,7 +208,13 @@ extra or ambiguous candidates in those clips or five selected no-tyre clips. The
 measurements, and they do not establish safe recognition. A further selected frame from the same run had five
 marked stacks: all five matched at original size and three after resizing, with no extra or ambiguous candidates.
 The offline `inspect-player` command searches a caller-supplied same-scale template and reports bounded,
-suppressed appearance candidates without claiming player identity or lane. A template from one of six selected
+suppressed appearance candidates without claiming player identity or lane. Given caller-supplied lane edges,
+it additionally maps a single non-truncated reported match wholly contained in a lane to a candidate lane;
+otherwise it reports unknown. Suppression may hide nearby candidates and this is not verified player-lane
+recognition. On four selected clips from the same run, a template cropped from one of them with a threshold
+of 0.8 gave lane 3 for two lane-3-looking examples, unknown for a lane-1-looking car whose template crossed
+the top lane boundary, and unknown for a car between lanes. This is not an independent accuracy sample.
+A template from one of six selected
 clips and a caller-selected correlation threshold of 0.8 produced four player-looking matches, two misses and no
 extra candidates at both original size and after resizing the clips and template; the sample comes from the same
 run and is not independent. Complete tyre-stack and barrier
@@ -221,11 +231,27 @@ recognition and independent annotated measurements are still missing. SC-010 per
 run and per-action freshness remain unmeasured.
 The offline `measure-detector` command additionally runs one selected experimental detector on annotated track
 crops, reporting unique same-lane horizontal-overlap matches, misses, extra candidates and ambiguous matches.
+The offline `measure-player` command compares template candidates with caller-supplied player boxes using
+two-dimensional overlap and reports matches, misses, ambiguous cases and false candidates. A truncated
+player frame has unknown match status, and truncated false-candidate counts are lower bounds. It does not
+validate annotations, sample independence, player identity, lane, SC-003 or SC-010. When supplied lane
+edges and manual lane labels, it also compares candidate lanes, counting a candidate on a different object as
+incorrect rather than crediting its lane, and reports unknown or inapplicable cases separately.
 On three selected clips from the original calibration run, using a caller-selected horizontal overlap threshold
 of 0.3, the earlier tyre detector matched three marked stacks with no extra candidates or ambiguous matches;
 resizing those clips to 748 by 350 pixels produced three misses. The subsequent two-threshold calibration
 results are described above. These non-independent samples are not perception accuracy measurements and do not
 validate the matching threshold. Neither command establishes SC-003 or SC-010.
+The offline `benchmark-frame` command times all four experimental detectors on a repeatedly processed decoded
+image, after one warmup. It excludes capture, decoding, other perception and actions; its rate is not the SC-010
+perception rate during a run and cannot establish action freshness or authorize driving.
+On two selected 1199-by-490 crops from the same owner-driven recording, simultaneous local invocations with
+30 measured repetitions each reported 77.8 and 79.4 frames per second respectively using the earlier batch-only
+timer. These are isolated detector timings under shared load, not independent samples or live end-to-end
+throughput measurements. The command now also reports per-pass timing bounds and counts of passes taking at
+least 100 ms; those do not measure capture age or action freshness. A later single-process check of one of
+those crops reported 83.1 frames per second over 30 repeated passes, with a maximum detector pass of 12.81 ms
+and none at least 100 ms. This single repeated crop does not establish a representative or end-to-end rate.
 
 **Checkpoint**: Perception is validated offline; unmeasured accuracy or throughput is reported as unverified, not
 inferred from screencast frame rate.
@@ -258,24 +284,30 @@ explicit consent, fresh frames, input mapping, immediate stop and key release, a
 
 **Checkpoint**: Offline control remains disabled by default; live claims require T041's external prerequisites and
 observations. Every run requires new consent.
+The owner reported that automated keyboard play is permitted, but supplied an owner confirmation rather than an
+independently verifiable organiser reference. This statement does not satisfy the remaining perception, timing,
+window-identity or per-run consent gates and has not enabled driving.
 
 **Partial T037**: The offline guard now additionally requires explicit caller-supplied native-foreground,
 run-scoped-consent and capture-freshness assertions. These booleans do not themselves verify the native window,
-obtain or revoke consent, prove capture time, or release keys; none of those integrations exists yet.
+obtain or revoke consent, prove capture time, or release keys. A separate sequential mock integration checks
+recorded consent and native identity, but the other assertions remain caller-supplied.
 
 **Partial T030/T035**: A Windows native probe and mocked identity checks fail closed on foreground, handle,
 process, executable path, title, visibility, minimized or cloaked state; identity is rechecked before returning.
 Process-image lookup was also checked against the local Python process. The probe has not been validated on the
-game window, bound to the game tab, connected to the guard, or used to activate a window. A successful check is
-only a snapshot and cannot alone authorize a subsequent key press.
+game window, bound to the game tab, or used to activate a window. A mockable sequential wrapper uses the probe
+with the guard; a successful check is only a snapshot and cannot alone authorize a subsequent key press.
 
 **Partial T031/T036**: A mockable consent request names the run, window and Up/Down/Space controls, accepts only
 an explicit affirmative response before the deadline, binds the grant to the run and full window identity, and
 supports one-way release. An offline wrapper persists confirmation before returning a grant and revokes before
 recording a release; failed release writes are explicit and retryable without reactivating the grant. Timestamp
 comparisons are timezone-aware, and initialized database connections protect linked race start times. Persisted
-records are not reusable grants. The synchronous adapter must enforce its own timeout. No real confirmation UI,
-focus-loss integration or key release is implemented; this is not connected to driving.
+records are not reusable grants. The synchronous adapter must enforce its own timeout. A sequential mock wrapper
+revokes consent before attempting key release on detected safety denial, safety-read failure or explicit stop,
+then records the release. No real confirmation UI or
+continuous focus-loss monitoring is implemented; this is not connected to driving.
 
 **Partial T033/T039**: An isolated avoid-first planner accepts caller-supplied lane-clearance, safe-entry,
 collision-time and jump evidence, plus measured maneuver durations. It stops on unknown or conflicting facts,
@@ -286,9 +318,12 @@ durations are verified, and the planner is not connected to input or the game.
 **Partial T032/T038**: A mockable key boundary maps lane/jump actions to Up/Down/Space, checks the supplied
 guard on each request, releases held keys when a check fails and retries uncertain releases. When an input or
 safety failure and its cleanup both fail, both errors are reported without discarding the pending release.
-It has no live
-keyboard adapter or automatic focus/consent monitoring; callers must actively refresh it, so it cannot satisfy
-immediate stop requirements or authorize driving.
+Safety denial, invalid action or input/release failure permanently stops that boundary, even if supplied
+state later recovers; failed releases can still be retried. It does not revoke consent or enforce a new run.
+It has no live keyboard adapter or automatic focus/consent monitoring; callers must actively refresh it,
+so it cannot satisfy immediate stop requirements or authorize driving.
+The separate recorded-consent wrapper combines these mockable pieces and preserves both input and recording
+failures, but cannot ensure focus or consent remains valid atomically until input is delivered.
 
 **Partial T034/T040**: A deterministic offline lifecycle applies the supplied safety context before the planner
 and latches a stop after denial, an uncertain plan, interruption or an evaluation error. Integration tests cover

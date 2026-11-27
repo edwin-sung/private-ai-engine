@@ -36,6 +36,23 @@ class RunConsent:
         with self._lock:
             return self._release_reason is None and self._run_id == run_id and self._window == window
 
+    def recorded_for(self, confirmation_id: str, run_id: str, window: WindowIdentity) -> bool:
+        with self._lock:
+            return (
+                self._confirmation_id == confirmation_id
+                and self._run_id == run_id
+                and self._window == window
+                and self._release_reason is None
+            )
+
+    def release_if_active(self, reason: str) -> str:
+        if reason not in ("run_ended", "owner_withdrew", "foreground_lost", "safety_stop"):
+            raise ValueError("Invalid consent release reason.")
+        with self._lock:
+            if self._release_reason is None:
+                self._release_reason = reason
+            return self._release_reason
+
     def release(self, reason: str) -> None:
         if reason not in ("run_ended", "owner_withdrew", "foreground_lost", "safety_stop"):
             raise ValueError("Invalid consent release reason.")
@@ -148,9 +165,7 @@ def release_recorded_run_consent(
     grant = result.grant
     if grant is None or result.confirmation_id is None or grant._confirmation_id != result.confirmation_id:
         raise ValueError("A matching recorded consent grant is required.")
-    if grant.release_reason is None:
-        grant.release(reason)
-    elif grant.release_reason != reason:
+    if grant.release_if_active(reason) != reason:
         raise ValueError("Consent has already been released for a different reason.")
     released_at = wall_clock()
     if not isinstance(released_at, datetime) or released_at.utcoffset() is None:

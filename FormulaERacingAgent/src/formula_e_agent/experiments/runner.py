@@ -1054,7 +1054,7 @@ def evaluate_setup_candidates(
     observations: list[CandidateObservation] = []
     expected_fitted = original
     restoration_allowed = True
-    applying = False
+    applying: SetupCombination | None = None
     try:
         for candidate in selected:
             if adapter.read_fitted() != expected_fitted:
@@ -1067,12 +1067,12 @@ def evaluate_setup_candidates(
                 if adapter.read_candidate() != candidate:
                     raise ValueError("The visible candidate does not match the requested setup.")
             else:
-                applying = True
+                applying = candidate
                 adapter.apply_free_setup(candidate)
                 if adapter.read_fitted() != candidate:
                     raise ValueError("The fitted setup does not match the requested candidate.")
                 expected_fitted = candidate
-                applying = False
+                applying = None
             measurements = adapter.read_measurements()
             if not isinstance(measurements, tuple) or not all(
                 isinstance(item, ControlledMeasurement) for item in measurements
@@ -1086,9 +1086,12 @@ def evaluate_setup_candidates(
             observations.append(CandidateObservation(candidate, measurements))
     finally:
         if mode == "temporary_saved" and restoration_allowed:
-            if not applying and adapter.read_fitted() != expected_fitted:
+            fitted = adapter.read_fitted()
+            permitted = (expected_fitted,) if applying is None else (expected_fitted, applying)
+            if fitted not in permitted:
                 raise SetupRestorationError("The fitted setup changed unexpectedly; owner intervention is required.")
-            adapter.apply_free_setup(original)
+            if fitted != original:
+                adapter.apply_free_setup(original)
             if adapter.read_fitted() != original:
                 raise SetupRestorationError("Original fitted setup restoration could not be verified.")
         elif mode == "verified_preview" and adapter.read_fitted() != original:

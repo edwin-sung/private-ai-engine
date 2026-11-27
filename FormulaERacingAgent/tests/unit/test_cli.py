@@ -185,6 +185,284 @@ def test_inspect_player_rejects_missing_image(capsys, tmp_path):
     assert captured.out == ""
 
 
+def test_inspect_player_can_report_a_possible_lane_with_supplied_boundaries(capsys, tmp_path):
+    template = np.full((18, 30, 3), 30, dtype=np.uint8)
+    cv2.rectangle(template, (4, 8), (25, 13), (220, 80, 40), -1)
+    cv2.rectangle(template, (12, 4), (17, 7), (240, 240, 240), -1)
+    image = np.full((100, 200, 3), 50, dtype=np.uint8)
+    image[40:58, 20:50] = template
+    for path, pixels in ((tmp_path / "frame.png", image), (tmp_path / "template.png", template)):
+        success, encoded = cv2.imencode(".png", pixels)
+        assert success
+        path.write_bytes(encoded.tobytes())
+
+    assert cli.main([
+        "inspect-player", str(tmp_path / "frame.png"), str(tmp_path / "template.png"),
+        "--threshold", "0.99", "--lane-edges", "0", "30", "60", "100",
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["candidate_lane"] == 2
+    assert report["lane_edges_px"] == [0, 30, 60, 100]
+    assert "cannot" in report["warning"]
+    assert cli.main([
+        "inspect-player", str(tmp_path / "frame.png"), str(tmp_path / "template.png"),
+        "--threshold", "0.99", "--lane-edges", "0", "60", "30", "100",
+    ]) == 2
+    captured = capsys.readouterr()
+    assert "lane boundaries" in captured.err
+    assert captured.out == ""
+
+
+def test_measure_player_reports_matches_misses_and_false_candidates(monkeypatch, capsys, tmp_path):
+    template = np.full((18, 30, 3), 30, dtype=np.uint8)
+    cv2.rectangle(template, (4, 8), (25, 13), (220, 80, 40), -1)
+    cv2.rectangle(template, (12, 4), (17, 7), (240, 240, 240), -1)
+    matching = np.full((100, 200, 3), 50, dtype=np.uint8)
+    matching[12:30, 20:50] = template
+    matching[65:83, 20:50] = template
+    blank = np.full((100, 200, 3), 50, dtype=np.uint8)
+    for name, pixels in (("template.png", template), ("matching.png", matching), ("blank.png", blank)):
+        success, encoded = cv2.imencode(".png", pixels)
+        assert success
+        (tmp_path / name).write_bytes(encoded.tobytes())
+    sample = {
+        "template": "template.png",
+        "frames": [
+            {"id": "match", "image": "matching.png", "player": [20, 12, 50, 30]},
+            {"id": "miss", "image": "blank.png", "player": [20, 12, 50, 30]},
+            {"id": "negative", "image": "matching.png", "player": None},
+            {"id": "ambiguous", "image": "matching.png", "player": [20, 12, 50, 83]},
+        ],
+    }
+    source = tmp_path / "sample.json"
+    source.write_text(json.dumps(sample), encoding="utf-8")
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+
+    assert cli.main(["measure-player", str(source), "--threshold", "0.99", "--overlap", "0.2"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [frame["status"] for frame in report["frames"]] == ["matched", "missed", "absent", "ambiguous"]
+    assert [len(frame["false_positive_candidates"]) for frame in report["frames"]] == [1, 0, 2, 0]
+    assert "cannot authorize driving" in report["warning"]
+
+
+def test_measure_player_rejects_invalid_annotation(capsys, tmp_path):
+    image = np.full((40, 50, 3), 30, dtype=np.uint8)
+    image[4:8, 4:8] = 100
+    success, encoded = cv2.imencode(".png", image)
+    assert success
+    (tmp_path / "image.png").write_bytes(encoded.tobytes())
+    source = tmp_path / "sample.json"
+    source.write_text(json.dumps({
+        "template": "image.png",
+        "frames": [{"id": "invalid", "image": "image.png", "player": [10, 10, 60, 20]}],
+    }), encoding="utf-8")
+
+    assert cli.main(["measure-player", str(source), "--threshold", "0.9", "--overlap", "0.5"]) == 2
+    captured = capsys.readouterr()
+    assert "cannot measure player" in captured.err
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize(
+    ("duplicate", "threshold", "overlap"),
+    [(True, "0.9", "0.5"), (False, "nan", "0.5"), (False, "0.9", "nan")],
+)
+def test_measure_player_rejects_duplicate_frames_and_invalid_thresholds(
+    capsys, tmp_path, duplicate, threshold, overlap
+):
+    image = np.full((40, 50, 3), 30, dtype=np.uint8)
+    image[4:8, 4:8] = 100
+    success, encoded = cv2.imencode(".png", image)
+    assert success
+    (tmp_path / "image.png").write_bytes(encoded.tobytes())
+    frame = {"id": "frame", "image": "image.png", "player": None}
+    source = tmp_path / "sample.json"
+    source.write_text(json.dumps({
+        "template": "image.png", "frames": [frame, frame] if duplicate else [frame],
+    }), encoding="utf-8")
+
+    assert cli.main(["measure-player", str(source), "--threshold", threshold, "--overlap", overlap]) == 2
+    captured = capsys.readouterr()
+    assert "cannot measure player" in captured.err
+    assert captured.out == ""
+
+
+def test_measure_player_does_not_claim_a_unique_match_when_candidates_are_truncated(capsys, tmp_path):
+    template = np.full((18, 30, 3), 30, dtype=np.uint8)
+    cv2.rectangle(template, (4, 8), (25, 13), (220, 80, 40), -1)
+    cv2.rectangle(template, (12, 4), (17, 7), (240, 240, 240), -1)
+    image = np.full((100, 450, 3), 50, dtype=np.uint8)
+    for x in range(10, 375, 33):
+        image[20:38, x:x + 30] = template
+    for name, pixels in (("template.png", template), ("frame.png", image)):
+        success, encoded = cv2.imencode(".png", pixels)
+        assert success
+        (tmp_path / name).write_bytes(encoded.tobytes())
+    source = tmp_path / "sample.json"
+    source.write_text(json.dumps({
+        "template": "template.png",
+        "frames": [{"id": "crowded", "image": "frame.png", "player": [10, 20, 40, 38]}],
+    }), encoding="utf-8")
+
+    assert cli.main(["measure-player", str(source), "--threshold", "0.99", "--overlap", "0.5"]) == 0
+    frame = json.loads(capsys.readouterr().out)["frames"][0]
+    assert frame["appearance"]["truncated"] is True
+    assert frame["status"] == "unknown_truncated"
+
+
+def test_measure_player_scores_candidate_lane_only_against_matched_player(capsys, tmp_path):
+    template = np.full((18, 30, 3), 30, dtype=np.uint8)
+    cv2.rectangle(template, (4, 8), (25, 13), (220, 80, 40), -1)
+    cv2.rectangle(template, (12, 4), (17, 7), (240, 240, 240), -1)
+    image = np.full((100, 200, 3), 50, dtype=np.uint8)
+    image[40:58, 20:50] = template
+    for name, pixels in (("template.png", template), ("frame.png", image)):
+        success, encoded = cv2.imencode(".png", pixels)
+        assert success
+        (tmp_path / name).write_bytes(encoded.tobytes())
+    frame = {
+        "id": "correct", "image": "frame.png", "player": [20, 40, 50, 58],
+        "lane_edges": [0, 30, 60, 100], "expected_lane": 2,
+    }
+    source = tmp_path / "sample.json"
+    source.write_text(json.dumps({
+        "template": "template.png",
+        "frames": [
+            frame,
+            {**frame, "id": "wrong-lane", "expected_lane": 3},
+            {**frame, "id": "crossing", "lane_edges": [0, 30, 50, 100]},
+            {**frame, "id": "wrong-object", "player": [100, 40, 130, 58]},
+            {**frame, "id": "absent", "player": None, "expected_lane": None},
+        ],
+    }), encoding="utf-8")
+
+    assert cli.main(["measure-player", str(source), "--threshold", "0.99", "--overlap", "0.5"]) == 0
+    frames = json.loads(capsys.readouterr().out)["frames"]
+    assert [frame["lane_evaluation"]["status"] for frame in frames] == [
+        "correct", "incorrect", "unknown", "incorrect", "not_applicable",
+    ]
+    assert [frame["lane_evaluation"]["candidate_lane"] for frame in frames] == [2, 2, None, 2, 2]
+    assert len(frames[-1]["false_positive_candidates"]) == 1
+
+
+@pytest.mark.parametrize("lane_fields", [
+    {"lane_edges": [0, 30, 60, 100]},
+    {"lane_edges": [0, 30, 60, 100], "expected_lane": True},
+    {"lane_edges": [0, 60, 30, 100], "expected_lane": 2},
+])
+def test_measure_player_rejects_invalid_lane_annotations(capsys, tmp_path, lane_fields):
+    image = np.full((100, 100, 3), 30, dtype=np.uint8)
+    image[4:8, 4:8] = 100
+    success, encoded = cv2.imencode(".png", image)
+    assert success
+    (tmp_path / "image.png").write_bytes(encoded.tobytes())
+    source = tmp_path / "sample.json"
+    source.write_text(json.dumps({
+        "template": "image.png",
+        "frames": [{"id": "frame", "image": "image.png", "player": [1, 1, 10, 10], **lane_fields}],
+    }), encoding="utf-8")
+    assert cli.main(["measure-player", str(source), "--threshold", "0.9", "--overlap", "0.5"]) == 2
+    assert "cannot measure player" in capsys.readouterr().err
+
+
+def test_benchmark_frame_times_complete_detector_pipeline_offline(monkeypatch, capsys, tmp_path):
+    image = np.full((490, 1199, 3), 70, dtype=np.uint8)
+    success, encoded = cv2.imencode(".png", image)
+    assert success
+    image_path = tmp_path / "frame.png"
+    image_path.write_bytes(encoded.tobytes())
+    calls = []
+    real_detectors = cli._track_candidates
+
+    def tracked_detectors(frame, edges):
+        calls.append(edges)
+        return real_detectors(frame, edges)
+
+    monkeypatch.setattr(cli, "_track_candidates", tracked_detectors)
+    times = iter((
+        1_000_000_000,
+        1_000_000_000, 1_050_000_000,
+        1_050_000_000, 1_150_000_000,
+        1_150_000_000, 1_350_000_000,
+        1_350_000_000, 1_450_000_000,
+        1_450_000_000, 1_550_000_000,
+        3_000_000_000,
+    ))
+    monkeypatch.setattr(cli.time, "perf_counter_ns", lambda: next(times))
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+    assert cli.main([
+        "benchmark-frame", str(image_path), "--lane-edges", "257", "320", "386", "455",
+        "--iterations", "5",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert len(calls) == 6
+    assert result["warmup_frames"] == 1
+    assert result["measured_frames"] == 5
+    assert result["elapsed_seconds"] == 2
+    assert result["frames_per_second"] == 2.5
+    assert result["mean_processing_ms"] == 400
+    assert result["minimum_detector_ms"] == 50
+    assert result["maximum_detector_ms"] == 200
+    assert result["detector_frames_at_least_100_ms"] == 4
+    assert "SC-010" in result["warning"]
+    assert "capture" in result["warning"]
+
+
+@pytest.mark.parametrize("iterations", ["0", "1001"])
+def test_benchmark_frame_rejects_unbounded_iterations(capsys, tmp_path, iterations):
+    assert cli.main([
+        "benchmark-frame", str(tmp_path / "missing.png"), "--lane-edges", "1", "2", "3", "4",
+        "--iterations", iterations,
+    ]) == 2
+    assert "iterations" in capsys.readouterr().err.lower()
+
+
+def test_benchmark_frame_rejects_nonadvancing_clock(monkeypatch, capsys, tmp_path):
+    success, encoded = cv2.imencode(".png", np.full((490, 1199, 3), 70, dtype=np.uint8))
+    assert success
+    image_path = tmp_path / "frame.png"
+    image_path.write_bytes(encoded.tobytes())
+    monkeypatch.setattr(cli.time, "perf_counter_ns", lambda: 5)
+    assert cli.main([
+        "benchmark-frame", str(image_path), "--lane-edges", "257", "320", "386", "455",
+        "--iterations", "1",
+    ]) == 2
+    assert "clock" in capsys.readouterr().err.lower()
+
+
+def test_benchmark_frame_rejects_inconsistent_batch_timing(monkeypatch, capsys, tmp_path):
+    success, encoded = cv2.imencode(".png", np.full((490, 1199, 3), 70, dtype=np.uint8))
+    assert success
+    image_path = tmp_path / "frame.png"
+    image_path.write_bytes(encoded.tobytes())
+    times = iter((20, 10, 30, 25))
+    monkeypatch.setattr(cli.time, "perf_counter_ns", lambda: next(times))
+    assert cli.main([
+        "benchmark-frame", str(image_path), "--lane-edges", "257", "320", "386", "455",
+        "--iterations", "1",
+    ]) == 2
+    assert "clock" in capsys.readouterr().err.lower()
+
+
+def test_benchmark_frame_uses_real_clock_and_rejects_invalid_geometry(capsys, tmp_path):
+    success, encoded = cv2.imencode(".png", np.full((490, 1199, 3), 70, dtype=np.uint8))
+    assert success
+    image_path = tmp_path / "frame.png"
+    image_path.write_bytes(encoded.tobytes())
+    assert cli.main([
+        "benchmark-frame", str(image_path), "--lane-edges", "257", "320", "386", "455",
+        "--iterations", "2",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["elapsed_seconds"] > 0
+    assert result["frames_per_second"] > 0
+    assert cli.main([
+        "benchmark-frame", str(image_path), "--lane-edges", "257", "320", "320", "455",
+        "--iterations", "2",
+    ]) == 2
+    assert capsys.readouterr().err
+
+
 def test_create_experiment_candidate_is_offline_and_reports_candidate(monkeypatch, capsys, tmp_path):
     database_path = tmp_path / "candidates.sqlite3"
     connection = open_database(database_path)
@@ -610,6 +888,81 @@ def test_compare_setups_reports_evidence_and_preview_exclusions_without_game(
         {"measurement_id": "preview", "reason": "unfitted development preview"}
     ]
     assert "not" in result["comparison"]["explanation"].lower()
+
+
+def test_setup_coverage_reports_recorded_and_unseen_combinations_offline(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "setups.sqlite3"
+    connection = open_database(database_path)
+    save_car_configuration(connection, CarConfiguration(
+        "baseline", "2026-11-26T00:00:00+00:00",
+        {"aerodynamics": "Balanced", "tyres_and_chassis": "Balanced"},
+        {"power_delivery": "Balanced"}, "baseline",
+    ))
+    save_car_configuration(connection, CarConfiguration(
+        "unknown", "2026-11-26T00:00:00+00:00", {}, {}, "experiment",
+    ))
+    save_car_configuration(connection, CarConfiguration(
+        "outside", "2026-11-26T00:00:00+00:00",
+        {"aerodynamics": "Balanced", "tyres_and_chassis": "Balanced"},
+        {"power_delivery": "Unlisted"}, "experiment",
+    ))
+    save_setup_evaluation(connection, SetupEvaluation(
+        "evaluation", "2026-11-26T00:00:00+00:00", "baseline", "running", 27, 1, False,
+    ))
+    save_setup_evaluation(connection, SetupEvaluation(
+        "empty", "2026-11-26T00:00:00+00:00", "baseline", "running", 27, 0, False,
+    ))
+    for measurement_id, config in (
+        ("visible", "baseline"), ("visible-2", "baseline"),
+        ("unmapped", "unknown"), ("unlisted", "outside"),
+    ):
+        save_setup_measurement(connection, SetupMeasurement(
+            measurement_id, "evaluation", config, "2026-11-26T00:01:00+00:00",
+            "0-180 km/h", 4.4, "s", "acceleration", "candidate",
+            raw_text="4.4 s", development_preview=True,
+        ))
+    connection.close()
+    options = {
+        "power_delivery": ["Balanced", "Attack", "Efficient"],
+        "aerodynamics": ["Balanced", "Tow", "Speed"],
+        "tyres_and_chassis": ["Balanced", "Agile", "Stable"],
+    }
+    options_path = tmp_path / "options.json"
+    options_path.write_text(json.dumps(options), encoding="utf-8")
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+    assert cli.main(["setup-coverage", "evaluation", str(options_path)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert len(result["coverage"]["observed"]) == 1
+    assert len(result["coverage"]["unobserved"]) == 26
+    assert result["recorded_configurations"][0]["configuration_id"] == "baseline"
+    assert result["recorded_configurations"][0]["measurement_ids"] == ["visible", "visible-2"]
+    assert len(result["measurements"]) == 4
+    preview = next(item for item in result["measurements"] if item["measurement_id"] == "visible")
+    assert preview["raw_text"] == "4.4 s"
+    assert preview["development_preview"] is True
+    assert result["comparison_status"] == "available"
+    assert result["comparison"]["ignored"][0]["reason"] == "unfitted development preview"
+    assert [item["configuration_id"] for item in result["unmapped_configurations"]] == ["outside", "unknown"]
+    assert "outside" in result["unmapped_configurations"][0]["reason"]
+    assert "missing" in result["unmapped_configurations"][1]["reason"]
+    assert "complete" in result["warning"]
+    assert cli.main(["setup-coverage", "empty", str(options_path)]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["comparison_status"] == "no_measurements"
+    assert empty["comparison"] is None
+    assert len(empty["coverage"]["unobserved"]) == 27
+
+
+def test_setup_coverage_rejects_duplicate_or_invalid_options(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "setups.sqlite3"
+    connection = open_database(database_path)
+    connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    options = tmp_path / "options.json"
+    options.write_text('{"power_delivery":[],"power_delivery":[]}', encoding="utf-8")
+    assert cli.main(["setup-coverage", "missing", str(options)]) == 2
+    assert "duplicate" in capsys.readouterr().err.lower()
 
 
 def test_compare_setups_reports_missing_database_without_creating_it(monkeypatch, capsys, tmp_path):

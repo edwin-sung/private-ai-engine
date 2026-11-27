@@ -1,14 +1,25 @@
 from dataclasses import replace
+from datetime import datetime, timezone
+import sqlite3
 
 import pytest
 
 from formula_e_agent.control.run_guard import RunSafetyContext
+from formula_e_agent.control.actions import RecordedGuardedInput
+from formula_e_agent.control.owner_consent import (
+    release_recorded_run_consent,
+    request_and_record_run_consent,
+)
+from formula_e_agent.control import owner_consent
+from formula_e_agent.control.window_focus import WindowIdentity
 from formula_e_agent.experiments.runner import OfflineDrivingLifecycle, record_offline_step
 from formula_e_agent.perception.game_state import GameScreen
 from formula_e_agent.persistence.database import open_database
 from formula_e_agent.persistence.repository import (
     CarConfiguration,
     load_driving_decisions,
+    load_control_confirmation,
+    release_control_confirmation,
     save_car_configuration,
 )
 from formula_e_agent.strategy.planner import ApproachingHazard, LaneForecast, PlannerObservation
@@ -25,6 +36,280 @@ OBSERVATION = PlannerObservation(
     lanes=(LaneForecast(1, 4, True), LaneForecast(2, 0.8), LaneForecast(3, None)),
     hazard=ApproachingHazard(2, 0.8, True, True, True, False),
 )
+
+
+class MockWindow:
+    foreground = 100
+
+    def foreground_window(self):
+        return self.foreground
+
+    def is_window(self, handle):
+        return True
+
+    def is_window_visible(self, handle):
+        return True
+
+    def is_window_minimized(self, handle):
+        return False
+
+    def is_window_cloaked(self, handle):
+        return False
+
+    def window_process_id(self, handle):
+        return 200
+
+    def window_title(self, handle):
+        return "Game"
+
+    def process_executable(self, process_id):
+        return r"C:\Edge\msedge.exe"
+
+
+class MockKeyboard:
+    def __init__(self):
+        self.events = []
+        self.fail_release = False
+
+    def down(self, key):
+        self.events.append(("down", key))
+
+    def up(self, key):
+        self.events.append(("up", key))
+        if self.fail_release:
+            raise RuntimeError("key release failed")
+
+
+@pytest.fixture
+def recorded_control(tmp_path):
+    database = open_database(tmp_path / "guarded.sqlite3")
+    window = WindowIdentity(100, 200, "Game", r"C:\Edge\msedge.exe")
+    times = iter((1.0, 2.0))
+    confirmation = request_and_record_run_consent(
+        database, "run-1", window, confirm=lambda prompt, timeout: True,
+        timeout_seconds=30, clock=lambda: next(times),
+        wall_clock=lambda: datetime(2026, 11, 26, tzinfo=timezone.utc),
+    )
+    keyboard = MockKeyboard()
+    probe = MockWindow()
+    control = RecordedGuardedInput(
+        keyboard, connection=database, consent=confirmation, run_id="run-1",
+        window=window, probe=probe, read_safety=lambda: SAFE,
+        wall_clock=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc),
+    )
+    yield database, confirmation, keyboard, probe, control
+    database.close()
+
+
+def test_recorded_guard_revokes_and_records_consent_on_focus_loss(recorded_control):
+    database, confirmation, keyboard, probe, control = recorded_control
+    assert control.hold("lane_up").allowed
+    probe.foreground = 101
+    assert not control.hold("jump").allowed
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert confirmation.confirmation_id is not None
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    probe.foreground = 100
+    assert not control.hold("jump").allowed
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_recorded_guard_detects_owner_withdrawal_and_releases_keys(recorded_control):
+    database, confirmation, keyboard, _, control = recorded_control
+    assert control.hold("lane_up").allowed
+    release_recorded_run_consent(
+        database, confirmation, "owner_withdrew",
+        wall_clock=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc),
+    )
+    assert not control.refresh().allowed
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "owner_withdrew"
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_recorded_guard_rejects_a_grant_for_another_run(recorded_control):
+    database, confirmation, keyboard, probe, _ = recorded_control
+    with pytest.raises(ValueError, match="consent"):
+        RecordedGuardedInput(
+            keyboard, connection=database, consent=confirmation, run_id="run-2",
+            window=WindowIdentity(100, 200, "Game", r"C:\Edge\msedge.exe"),
+            probe=probe, read_safety=lambda: SAFE,
+        )
+    assert keyboard.events == []
+
+
+def test_recorded_guard_revokes_consent_even_when_key_release_fails(recorded_control):
+    database, confirmation, keyboard, probe, control = recorded_control
+    assert control.hold("lane_up").allowed
+    keyboard.fail_release = True
+    probe.foreground = 101
+    with pytest.raises(RuntimeError, match="key release failed"):
+        control.refresh()
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert confirmation.confirmation_id is not None
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    keyboard.fail_release = False
+    assert not control.hold("jump").allowed
+    assert keyboard.events == [("down", "Up"), ("up", "Up"), ("up", "Up")]
+
+
+def test_recorded_guard_honors_a_release_already_saved_in_the_database(recorded_control):
+    database, confirmation, keyboard, _, control = recorded_control
+    assert control.hold("lane_up").allowed
+    assert confirmation.confirmation_id is not None
+    release_control_confirmation(
+        database, confirmation.confirmation_id, "2026-11-27T00:00:00+00:00", "owner_withdrew"
+    )
+    assert not control.hold("jump").allowed
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "owner_withdrew"
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_recorded_guard_revokes_grant_if_database_was_released_before_construction(recorded_control):
+    database, confirmation, keyboard, probe, _ = recorded_control
+    assert confirmation.confirmation_id is not None
+    release_control_confirmation(
+        database, confirmation.confirmation_id, "2026-11-27T00:00:00+00:00", "owner_withdrew"
+    )
+    with pytest.raises(ValueError, match="already been released"):
+        RecordedGuardedInput(
+            keyboard, connection=database, consent=confirmation, run_id="run-1",
+            window=WindowIdentity(100, 200, "Game", r"C:\Edge\msedge.exe"),
+            probe=probe, read_safety=lambda: SAFE,
+        )
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "owner_withdrew"
+    assert keyboard.events == []
+
+
+def test_explicit_run_stop_releases_and_records_consent(recorded_control):
+    database, confirmation, keyboard, _, control = recorded_control
+    assert control.hold("jump").allowed
+    control.stop("run_ended")
+    assert not control.hold("lane_up").allowed
+    assert confirmation.confirmation_id is not None
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "run_ended"
+    assert keyboard.events == [("down", "Space"), ("up", "Space")]
+
+
+@pytest.mark.parametrize("reason", ["run_ended", "owner_withdrew", "safety_stop"])
+def test_explicit_stop_revokes_consent_before_attempting_key_release(recorded_control, reason):
+    _, confirmation, keyboard, _, control = recorded_control
+    assert confirmation.grant is not None
+    assert control.hold("lane_up").allowed
+    observed = []
+    release = keyboard.up
+
+    def observe_release(key):
+        observed.append(confirmation.grant.release_reason)
+        release(key)
+
+    keyboard.up = observe_release
+    control.stop(reason)
+    assert observed == [reason]
+
+
+def test_detected_focus_loss_revokes_consent_before_attempting_key_release(recorded_control):
+    _, confirmation, keyboard, probe, control = recorded_control
+    assert confirmation.grant is not None
+    assert control.hold("lane_up").allowed
+    observed = []
+    release = keyboard.up
+
+    def observe_release(key):
+        observed.append(confirmation.grant.release_reason)
+        release(key)
+
+    keyboard.up = observe_release
+    probe.foreground = 101
+    assert not control.refresh().allowed
+    assert observed == ["safety_stop"]
+
+
+def test_safety_read_failure_revokes_consent_before_attempting_key_release(recorded_control):
+    database, confirmation, keyboard, _, control = recorded_control
+    assert confirmation.grant is not None
+    assert control.hold("lane_up").allowed
+    observed = []
+    release = keyboard.up
+
+    def observe_release(key):
+        observed.append(confirmation.grant.release_reason)
+        release(key)
+
+    def fail_safety():
+        raise RuntimeError("safety unavailable")
+
+    keyboard.up = observe_release
+    control._read_safety = fail_safety
+    with pytest.raises(RuntimeError, match="safety unavailable"):
+        control.refresh()
+    assert observed == ["safety_stop"]
+    assert confirmation.confirmation_id is not None
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    assert not control.hold("jump").allowed
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_recorded_guard_reports_and_retries_key_and_consent_release_failures(
+    recorded_control, monkeypatch
+):
+    database, confirmation, keyboard, probe, control = recorded_control
+    assert control.hold("lane_up").allowed
+    keyboard.fail_release = True
+    probe.foreground = 101
+    release = owner_consent.release_control_confirmation
+
+    def failed_record(*args):
+        raise sqlite3.OperationalError("recording failed")
+
+    monkeypatch.setattr(owner_consent, "release_control_confirmation", failed_record)
+    with pytest.raises(ExceptionGroup) as error:
+        control.refresh()
+    assert [str(item) for item in error.value.exceptions] == ["key release failed", "recording failed"]
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert confirmation.confirmation_id is not None
+    assert load_control_confirmation(database, confirmation.confirmation_id).released_at is None
+
+    monkeypatch.setattr(owner_consent, "release_control_confirmation", release)
+    keyboard.fail_release = False
+    assert not control.hold("jump").allowed
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    assert keyboard.events == [("down", "Up"), ("up", "Up"), ("up", "Up")]
+
+
+def test_recorded_guard_rejects_mismatched_confirmation_id(recorded_control):
+    database, confirmation, keyboard, probe, _ = recorded_control
+    forged = replace(confirmation, confirmation_id="different")
+    with pytest.raises(ValueError, match="consent"):
+        RecordedGuardedInput(
+            keyboard, connection=database, consent=forged, run_id="run-1",
+            window=WindowIdentity(100, 200, "Game", r"C:\Edge\msedge.exe"),
+            probe=probe, read_safety=lambda: SAFE,
+        )
+    assert keyboard.events == []
+
+
+def test_recorded_guard_revokes_grant_if_confirmation_cannot_be_verified(recorded_control):
+    database, confirmation, keyboard, probe, _ = recorded_control
+    assert confirmation.confirmation_id is not None
+    database.execute(
+        "UPDATE control_confirmations SET window_title = ? WHERE confirmation_id = ?",
+        ("Different window", confirmation.confirmation_id),
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        RecordedGuardedInput(
+            keyboard, connection=database, consent=confirmation, run_id="run-1",
+            window=WindowIdentity(100, 200, "Game", r"C:\Edge\msedge.exe"),
+            probe=probe, read_safety=lambda: SAFE,
+        )
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert keyboard.events == []
 
 
 def lifecycle():

@@ -141,6 +141,68 @@ def test_unexpected_setup_change_when_measurement_fails_is_not_overwritten():
     assert ("apply", ORIGINAL) not in garage.calls
 
 
+@pytest.mark.parametrize("raise_during_apply", [True, False])
+def test_unexpected_setup_change_during_apply_is_not_overwritten(raise_during_apply):
+    garage = FakeGarage()
+    changed = SetupCombination("Balanced", "Tow", "Agile")
+
+    def unexpected_apply(combination):
+        garage.calls.append(("apply", combination))
+        if combination == CANDIDATE:
+            garage.fitted = changed
+            if raise_during_apply:
+                raise RuntimeError("apply failed")
+        else:
+            garage.fitted = combination
+
+    garage.apply_free_setup = unexpected_apply
+    with pytest.raises(SetupRestorationError, match="changed") as error:
+        evaluate_setup_candidates(
+            garage, OPTIONS, (CANDIDATE,), mode="temporary_saved",
+            approve=lambda original, candidates: True,
+        )
+    assert garage.fitted == changed
+    assert ("apply", ORIGINAL) not in garage.calls
+    assert isinstance(error.value.__context__, RuntimeError if raise_during_apply else ValueError)
+
+
+def test_failed_apply_without_a_change_does_not_write_the_original_setup_again():
+    garage = FakeGarage()
+
+    def failed_apply(combination):
+        garage.calls.append(("apply", combination))
+        raise RuntimeError("apply failed before change")
+
+    garage.apply_free_setup = failed_apply
+    with pytest.raises(RuntimeError, match="before change"):
+        evaluate_setup_candidates(
+            garage, OPTIONS, (CANDIDATE,), mode="temporary_saved",
+            approve=lambda original, candidates: True,
+        )
+    assert garage.fitted == ORIGINAL
+    assert garage.calls.count(("apply", ORIGINAL)) == 0
+
+
+def test_failed_later_apply_restores_the_original_from_the_previous_candidate():
+    garage = FakeGarage()
+    previous = SetupCombination("Endurance", "Balanced", "Balanced")
+    apply = garage.apply_free_setup
+
+    def failed_second_apply(combination):
+        if combination == CANDIDATE:
+            raise RuntimeError("second apply failed")
+        apply(combination)
+
+    garage.apply_free_setup = failed_second_apply
+    with pytest.raises(RuntimeError, match="second apply failed"):
+        evaluate_setup_candidates(
+            garage, OPTIONS, (previous, CANDIDATE), mode="temporary_saved",
+            approve=lambda original, candidates: True,
+        )
+    assert garage.fitted == ORIGINAL
+    assert ("apply", ORIGINAL) in garage.calls
+
+
 @pytest.mark.parametrize("failure", ["apply", "read"])
 def test_restore_original_even_if_change_or_measurement_fails(failure):
     garage = FakeGarage()
@@ -161,6 +223,20 @@ def test_restoration_failure_is_explicit_and_never_reported_as_success():
             garage, OPTIONS, (CANDIDATE,), mode="temporary_saved",
             approve=lambda original, candidates: True,
         )
+    assert garage.fitted == CANDIDATE
+
+
+def test_restoration_failure_retains_the_original_measurement_error():
+    garage = FakeGarage()
+    garage.failure = "read"
+    garage.restore_fails = True
+    with pytest.raises(RuntimeError, match="restore failed") as error:
+        evaluate_setup_candidates(
+            garage, OPTIONS, (CANDIDATE,), mode="temporary_saved",
+            approve=lambda original, candidates: True,
+        )
+    assert isinstance(error.value.__context__, RuntimeError)
+    assert str(error.value.__context__) == "read failed"
     assert garage.fitted == CANDIDATE
 
 

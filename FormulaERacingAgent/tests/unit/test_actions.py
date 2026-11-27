@@ -68,6 +68,82 @@ def test_guard_loss_releases_held_key_before_denying_next_action():
     assert keyboard.events == [("down", "Up"), ("up", "Up")]
 
 
+@pytest.mark.parametrize("unsafe", [
+    replace(SAFE, native_foreground_verified=False),
+    replace(SAFE, run_consent_active=False),
+    replace(SAFE, frame_age_ms=100),
+    replace(SAFE, screen=GameScreen.RESULT),
+])
+def test_safety_denial_latches_stop_when_state_later_recovers(unsafe):
+    keyboard = FakeKeyboard()
+    current = [SAFE]
+    control = GuardedInput(keyboard, read_safety=lambda: current[0])
+    assert control.hold("lane_up").allowed
+    current[0] = unsafe
+    denied = control.refresh()
+    current[0] = SAFE
+
+    assert not denied.allowed
+    assert control.hold("jump") == denied
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_initial_safety_denial_cannot_be_cleared_by_later_safe_state():
+    keyboard = FakeKeyboard()
+    current = [replace(SAFE, run_consent_active=False)]
+    control = GuardedInput(keyboard, read_safety=lambda: current[0])
+    assert not control.hold("lane_up").allowed
+    current[0] = SAFE
+    assert not control.hold("lane_up").allowed
+    assert keyboard.events == []
+
+
+def test_denial_latches_even_if_releasing_the_key_fails():
+    keyboard = FakeKeyboard()
+    current = [SAFE]
+    control = GuardedInput(keyboard, read_safety=lambda: current[0])
+    control.hold("lane_up")
+    current[0] = replace(SAFE, run_consent_active=False)
+    keyboard.fail_up = True
+    with pytest.raises(RuntimeError, match="up failed"):
+        control.refresh()
+    current[0] = SAFE
+    keyboard.fail_up = False
+
+    assert not control.hold("jump").allowed
+    assert keyboard.events == [("down", "Up"), ("up", "Up"), ("up", "Up")]
+
+
+def test_safety_read_failure_latches_stop_after_the_error_is_fixed():
+    keyboard = FakeKeyboard()
+    current = [None]
+
+    def read_safety():
+        if current[0] is None:
+            raise RuntimeError("safety unavailable")
+        return current[0]
+
+    control = GuardedInput(keyboard, read_safety=read_safety)
+    with pytest.raises(RuntimeError, match="safety unavailable"):
+        control.hold("jump")
+    current[0] = SAFE
+
+    assert not control.hold("jump").allowed
+    assert keyboard.events == []
+
+
+def test_keydown_failure_latches_stop_after_cleanup():
+    keyboard = FakeKeyboard()
+    keyboard.fail_down = True
+    control = GuardedInput(keyboard, read_safety=lambda: SAFE)
+    with pytest.raises(RuntimeError, match="down failed"):
+        control.hold("jump")
+    keyboard.fail_down = False
+
+    assert not control.hold("lane_up").allowed
+    assert keyboard.events == [("down", "Space"), ("up", "Space")]
+
+
 def test_safety_read_failure_releases_held_keys_and_propagates():
     keyboard = FakeKeyboard()
     current = [SAFE]
@@ -106,7 +182,7 @@ def test_failed_release_remains_pending_for_retry():
     assert keyboard.events == [("down", "Up"), ("up", "Up"), ("up", "Up")]
 
 
-def test_failed_release_must_be_retried_before_any_new_keydown():
+def test_failed_release_latches_stop_and_is_retried_without_new_keydown():
     keyboard = FakeKeyboard()
     control = GuardedInput(keyboard, read_safety=lambda: SAFE)
     control.hold("lane_up")
@@ -117,8 +193,9 @@ def test_failed_release_must_be_retried_before_any_new_keydown():
         control.hold("lane_up")
     assert keyboard.events == [("down", "Up"), ("up", "Up"), ("up", "Up")]
     keyboard.fail_up = False
-    assert control.hold("lane_down").allowed
-    assert keyboard.events[-2:] == [("up", "Up"), ("down", "Down")]
+    assert not control.hold("lane_down").allowed
+    assert keyboard.events[-1] == ("up", "Up")
+    assert ("down", "Down") not in keyboard.events
 
 
 def test_invalid_action_is_never_sent():
@@ -126,6 +203,7 @@ def test_invalid_action_is_never_sent():
     control = GuardedInput(keyboard, read_safety=lambda: SAFE)
     with pytest.raises(ValueError, match="action"):
         control.hold("restart")
+    assert not control.hold("jump").allowed
     assert keyboard.events == []
 
 

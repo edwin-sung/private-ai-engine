@@ -13,6 +13,7 @@ from formula_e_agent.perception.recognizer import (
     find_possible_barriers,
     find_possible_cones,
     find_possible_player_appearances,
+    find_possible_player_lane,
     find_possible_surge_strips,
     find_possible_tyres,
 )
@@ -159,6 +160,46 @@ def test_player_appearance_rejects_constant_or_oversized_templates():
         find_possible_player_appearances(image, np.full((5, 5, 3), (0, 0, 255), dtype=np.uint8), threshold=0.8)
     with pytest.raises(ValueError):
         find_possible_player_appearances(image, np.zeros((41, 5, 3), dtype=np.uint8), threshold=0.8)
+
+
+@pytest.mark.parametrize(
+    ("top", "expected"), [(10, 1), (12, 1), (30, 2), (40, 2), (70, 3), (82, 3), (25, None)]
+)
+def test_possible_player_lane_requires_a_unique_match_wholly_inside_one_lane(top, expected):
+    template = player_template()
+    image = np.full((100, 200, 3), 50, dtype=np.uint8)
+    image[top:top + 18, 20:50] = template
+
+    result = find_possible_player_lane(
+        image, template, threshold=0.99, lane_edges=(0, 30, 60, 100)
+    )
+
+    assert result.candidate_lane == expected
+    assert len(result.appearance.matches) == 1
+
+
+@pytest.mark.parametrize("count", [0, 2, 11])
+def test_possible_player_lane_is_unknown_without_a_unique_nontruncated_match(count):
+    template = player_template()
+    image = np.full((100, 450, 3), 50, dtype=np.uint8)
+    for index in range(count):
+        x = 10 + index * 33
+        image[10:28, x:x + 30] = template
+
+    result = find_possible_player_lane(
+        image, template, threshold=0.99, lane_edges=(0, 30, 60, 100)
+    )
+
+    assert result.candidate_lane is None
+    assert result.appearance.truncated is (count > 10)
+
+
+def test_possible_player_lane_rejects_invalid_lane_boundaries():
+    with pytest.raises(ValueError, match="lane boundaries"):
+        find_possible_player_lane(
+            np.full((100, 200, 3), 50, dtype=np.uint8),
+            player_template(), threshold=0.99, lane_edges=(0, 60, 30, 100),
+        )
 
 
 def associate(previous, current, *, now_ns=1_060_000_000, front=100, limit=30):

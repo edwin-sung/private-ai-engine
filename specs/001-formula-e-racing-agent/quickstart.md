@@ -102,15 +102,31 @@ It refuses to reassign a race or use a proposal lacking the complete baseline sn
 status do not prove a setup was fitted or that a controlled comparison occurred. Completed and invalid
 experiments cannot be changed through this command.
 No setup changes are made by this storage layer.
-An offline helper enumerates the caller-supplied free-option matrix and reports seen and unseen combinations.
-This coverage does not indicate whether the measurements for any combination are complete.
+To report setup records against a caller-supplied option matrix, save the `options` object from the example
+above as a standalone JSON object in `options.json`, then run:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent setup-coverage EVALUATION_ID options.json
+```
+
+The report lists combinations with at least one stored measurement record, combinations with no mapped record,
+the associated configuration and measurement IDs, saved measurement details and provenance, and configurations
+whose choices cannot be mapped. The
+option matrix is caller-supplied; the command does not verify that options are free or available. A recorded
+combination does not prove measurements are complete, fitted, non-preview or comparable, and an unmapped
+configuration must not be interpreted as absent. When measurements exist, the report also includes the
+provisional controlled-test comparison, including ignored and excluded records; otherwise its comparison status
+is `no_measurements`. The comparison uses the entire evaluation, including configurations that could not be
+mapped to the supplied matrix.
 An offline cell parser recognizes the observed acceleration, top-speed and charge-use formats, preserving raw
 text and reporting unsupported or missing values. Its development-preview flag is caller-supplied and persisted;
 unknown and unfitted-preview measurements are excluded from comparisons.
 A read-only table reader and atomic measurement recorder have been tested with mocked data and a synthetic Edge
 page only. The reader is not exposed by the CLI and has not been verified against the live game.
 An injected evaluation workflow tests approval and restoration with a mock adapter only; preview behavior has not
-been verified in the live Garage, and no live setup-changing adapter is available.
+been verified in the live Garage, and no live setup-changing adapter is available. The mocked restoration
+check rejects unexpected states even if applying a candidate fails, but it is not atomic and cannot detect
+changes away from and back to the same values.
 
 To compare saved measurements for an existing evaluation without connecting to the game:
 
@@ -216,6 +232,52 @@ threshold is not calibrated. Rescaling, overlays, jumping and different appearan
 other objects can match. The result cannot establish player identity, lane, frame age or safety; do not use it
 for driving. Do not put private frames or templates in the repository.
 
+Optionally add `--lane-edges TOP DIVIDER1 DIVIDER2 BOTTOM` using four ordered image-pixel boundaries.
+The output includes `candidate_lane` only for one non-truncated reported match whose entire template box is
+within one lane; otherwise it is `null`. Suppression can hide nearby candidates, the template may include
+background, and a jumping or lane-changing car can cross a boundary. This is a geometric hypothesis, not
+proof of player identity or lane, and must not be used for driving.
+
+To compare player-appearance candidates with annotated crops without opening the game:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent measure-player C:\path\to\player-sample.json --threshold 0.8 --overlap 0.5
+```
+
+The UTF-8 sample uses paths absolute or relative to the sample file. Each frame has a unique ID and either
+one manually annotated player box as `[left, top, right, bottom]` in image pixels (right and bottom exclusive),
+or `null` when the player is known to be absent:
+
+```json
+{
+  "template": "player-template.png",
+  "frames": [
+    {"id": "frame-001", "image": "frame-001.png", "player": [100, 260, 200, 300]},
+    {
+      "id": "frame-002",
+      "image": "frame-002.png",
+      "player": [100, 260, 200, 300],
+      "lane_edges": [257, 320, 386, 455],
+      "expected_lane": 1
+    }
+  ]
+}
+```
+
+Use the same image scale for the template and every frame. The report compares full boxes using the supplied
+two-dimensional intersection-over-union threshold and lists candidate indices that overlap or do not overlap
+the annotation. Multiple overlaps are ambiguous; if candidates are truncated, the match status is unknown
+and false-candidate counts are lower bounds. `absent` means the supplied annotation asserts the player is
+absent, not that the detector proved absence. Suppressed candidates are not counted.
+For lane scoring, supply both `lane_edges` and the manually labelled `expected_lane` (1 to 3) on a frame
+with a player box. On a frame where the player is known absent, set `player` and `expected_lane` to `null`.
+The optional lane result reports `correct` only when the candidate overlaps the annotated player and its
+lane matches; a wrong candidate or lane is `incorrect`, a missing or ambiguous lane is `unknown`, and an
+absent-player annotation is `not_applicable`. False candidates are still reported separately for such frames.
+Thresholds, annotation
+quality, independent sampling and representative coverage are not verified; this does not establish SC-003,
+SC-010, player identity or lane, or authorize driving.
+
 To score a previously prepared offline sample without opening the game:
 
 ```powershell
@@ -289,7 +351,15 @@ not delivered actions; ordinary evaluation exceptions are recorded as failures a
 fails, both errors are reported and the lifecycle remains stopped. Decision outcomes can be completed once.
 Do not include credentials, session data or personal information.
 The separate mockable key boundary reports both an input/safety failure and a failed release, keeping an
-uncertain release pending for retry. It is not a continuous monitor and has no live keyboard adapter.
+uncertain release pending for retry. A safety denial, invalid action or input/release failure permanently
+stops that boundary; later safe-looking inputs cannot resume it. This does not revoke consent or establish a
+new run, and the boundary is not a continuous monitor and has no live keyboard adapter.
+An offline sequential wrapper combines that boundary with recorded run consent and a native-window probe.
+On a detected safety denial, safety-read failure or explicit stop it revokes consent before attempting key
+release, then records the release. Cleanup failures are reported and can be retried. Focus is only checked at
+call time, other safety facts remain caller-supplied, and
+there is no atomic focus/consent-to-input guarantee, continuous monitor or live keyboard adapter. It must not
+be used to authorize driving.
 Unknown frame ages can be recorded as null; they never authorize control. Opening a database with the standard
 older decision schema migrates it transactionally, preserving existing records and schema objects. An unsupported
 custom decision schema fails explicitly and must be inspected before retrying.
@@ -311,6 +381,19 @@ and road bottom. The values above are only an example for a particular 1199-by-4
 each image geometry rather than assuming they apply. The command emits JSON with possible cones, tyre stacks, striped barriers
 and strip segments, the supplied geometry, unknown capture age, unimplemented observations and a safety warning. It does
 not open the browser, access the game, save the image or send input. The output is not suitable for driving.
+
+To time the same four experimental detectors on that decoded image:
+
+```powershell
+.\.venv\Scripts\python.exe -m formula_e_agent benchmark-frame C:\path\to\track.png --lane-edges 257 320 386 455 --iterations 100
+```
+
+The command performs one warmup, then measures 1–1000 repetitions with a monotonic clock. It reports elapsed
+time, batch-average processing time and frames per second for the four detectors only. It also reports minimum
+and maximum individual detector-pass times and how many passes took at least 100 ms; the batch average includes
+timing and loop overhead. Repeating one image is not a
+representative run; capture, decoding, player/HUD recognition, tracking, action processing and frame age are
+excluded. Neither the rate nor the per-pass count establishes the SC-010 threshold or authorizes driving.
 
 ## Verify game access
 

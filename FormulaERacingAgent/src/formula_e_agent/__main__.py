@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -20,15 +21,18 @@ from formula_e_agent.experiments.runner import (
     SetupOptions,
     compare_policy_snapshots,
     create_experiment_candidate,
+    enumerate_setup_combinations,
     evaluate_policy_attempts,
     link_recorded_race_to_experiment,
     rank_recorded_races,
     record_experiment_proposal,
     record_policy_evaluation,
     select_single_variable_experiments,
+    setup_combination_coverage,
 )
 from formula_e_agent.experiments.setup_recommender import compare_setups
 from formula_e_agent.perception.game_state import (
+    TrackDetection,
     combine_catalogues,
     observe_visible_page,
     unobserved_guide_mechanics,
@@ -38,12 +42,14 @@ from formula_e_agent.perception.recognizer import (
     find_possible_barriers,
     find_possible_cones,
     find_possible_player_appearances,
+    find_possible_player_lane,
     find_possible_surge_strips,
     find_possible_tyres,
 )
 from formula_e_agent.perception.validation import (
     evaluate_moment_accuracy,
     measure_detector,
+    measure_player_appearance,
     parse_annotated_moments,
 )
 from formula_e_agent.persistence.database import open_database
@@ -110,6 +116,17 @@ def _read_offline_image(path: Path) -> np.ndarray:
     return image
 
 
+def _track_candidates(
+    image: np.ndarray, lane_edges: tuple[int, int, int, int],
+) -> tuple[TrackDetection, ...]:
+    return (
+        *find_possible_cones(image, lane_edges=lane_edges),
+        *find_possible_surge_strips(image, lane_edges=lane_edges),
+        *find_possible_barriers(image, lane_edges=lane_edges),
+        *find_possible_tyres(image, lane_edges=lane_edges),
+    )
+
+
 def _inspect_frame(path: Path, lane_edges: tuple[int, int, int, int]) -> int:
     try:
         image = _read_offline_image(path)
@@ -117,12 +134,7 @@ def _inspect_frame(path: Path, lane_edges: tuple[int, int, int, int]) -> int:
         print(f"formula-e-agent: cannot read frame: {error}", file=sys.stderr)
         return 2
     try:
-        candidates = (
-            *find_possible_cones(image, lane_edges=lane_edges),
-            *find_possible_surge_strips(image, lane_edges=lane_edges),
-            *find_possible_barriers(image, lane_edges=lane_edges),
-            *find_possible_tyres(image, lane_edges=lane_edges),
-        )
+        candidates = _track_candidates(image, lane_edges)
     except ValueError as error:
         print(f"formula-e-agent: {error}", file=sys.stderr)
         return 2
@@ -146,11 +158,64 @@ def _inspect_frame(path: Path, lane_edges: tuple[int, int, int, int]) -> int:
     return 0
 
 
-def _inspect_player(path: Path, template_path: Path, threshold: float) -> int:
+def _benchmark_frame(path: Path, lane_edges: tuple[int, int, int, int], iterations: int) -> int:
+    if not 1 <= iterations <= 1000:
+        print("formula-e-agent: iterations must be between 1 and 1000.", file=sys.stderr)
+        return 2
+    try:
+        image = _read_offline_image(path)
+        _track_candidates(image, lane_edges)
+        start = time.perf_counter_ns()
+        frame_times: list[int] = []
+        for _ in range(iterations):
+            frame_start = time.perf_counter_ns()
+            _track_candidates(image, lane_edges)
+            frame_ns = time.perf_counter_ns() - frame_start
+            if frame_ns <= 0:
+                raise ValueError("The monotonic clock did not advance during a detector pass.")
+            frame_times.append(frame_ns)
+        elapsed_ns = time.perf_counter_ns() - start
+        if elapsed_ns <= 0 or elapsed_ns < sum(frame_times):
+            raise ValueError("The monotonic clock returned inconsistent detector timings.")
+        output = json.dumps({
+            "image_size": {"width": image.shape[1], "height": image.shape[0]},
+            "lane_edges_px": lane_edges,
+            "warmup_frames": 1,
+            "measured_frames": iterations,
+            "elapsed_seconds": elapsed_ns / 1_000_000_000,
+            "frames_per_second": iterations * 1_000_000_000 / elapsed_ns,
+            "mean_processing_ms": elapsed_ns / iterations / 1_000_000,
+            "minimum_detector_ms": min(frame_times) / 1_000_000,
+            "maximum_detector_ms": max(frame_times) / 1_000_000,
+            "detector_frames_at_least_100_ms": sum(
+                duration >= 100_000_000 for duration in frame_times
+            ),
+            "warning": (
+                "Timing repeats the same decoded image through four experimental detectors only, excluding "
+                "capture, decoding, player and HUD recognition, tracking, action processing and frame age. "
+                "It does not establish SC-010 or authorize driving."
+            ),
+        }, indent=2, allow_nan=False)
+    except (OSError, ValueError, cv2.error) as error:
+        print(f"formula-e-agent: cannot benchmark frame: {error}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
+
+
+def _inspect_player(
+    path: Path, template_path: Path, threshold: float, lane_edges: tuple[int, int, int, int] | None
+) -> int:
     try:
         image = _read_offline_image(path)
         template = _read_offline_image(template_path)
-        result = find_possible_player_appearances(image, template, threshold=threshold)
+        if lane_edges is None:
+            result = find_possible_player_appearances(image, template, threshold=threshold)
+            lane_output = {}
+        else:
+            candidate = find_possible_player_lane(image, template, threshold=threshold, lane_edges=lane_edges)
+            result = candidate.appearance
+            lane_output = {"lane_edges_px": lane_edges, "candidate_lane": candidate.candidate_lane}
     except (OSError, ValueError, cv2.error) as error:
         print(f"formula-e-agent: cannot inspect player appearance: {error}", file=sys.stderr)
         return 2
@@ -159,6 +224,7 @@ def _inspect_player(path: Path, template_path: Path, threshold: float) -> int:
         "template_size": {"width": template.shape[1], "height": template.shape[0]},
         "threshold": threshold,
         "appearance": asdict(result),
+        **lane_output,
         "warning": (
             "Experimental template matches only: other objects can match and the player can be missed. "
             "Nearby matches are suppressed and results are capped at ten. The template must match the "
@@ -175,6 +241,16 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError(f"Duplicate JSON field: {key}")
         result[key] = value
     return result
+
+
+def _parse_setup_options(data: object) -> SetupOptions:
+    fields = ("power_delivery", "aerodynamics", "tyres_and_chassis")
+    if (
+        not isinstance(data, dict) or set(data) != set(fields)
+        or any(not isinstance(data[field], list) for field in fields)
+    ):
+        raise ValueError("Options must provide arrays for all three setup dimensions.")
+    return SetupOptions(data["power_delivery"], data["aerodynamics"], data["tyres_and_chassis"])
 
 
 def _evaluate_perception(path: Path) -> int:
@@ -219,6 +295,105 @@ def _measure_detector(path: Path, overlap: float) -> int:
             "This does not establish SC-003 or SC-010 and cannot authorize driving."
         ),
     }, indent=2, allow_nan=False))
+    return 0
+
+
+def _measure_player(path: Path, threshold: float, overlap: float) -> int:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+        frames = measure_player_appearance(
+            data, base_path=path.parent, threshold=threshold, minimum_overlap=overlap
+        )
+    except (OSError, UnicodeError, ValueError, cv2.error) as error:
+        print(f"formula-e-agent: cannot measure player: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "threshold": threshold,
+        "minimum_box_iou": overlap,
+        "frames": [asdict(frame) for frame in frames],
+        "warning": (
+            "Results compare appearance candidates with supplied boxes only; they do not prove player "
+            "identity, lane, annotation quality, independent sampling or representativeness. False "
+            "candidate counts are lower bounds when results are truncated; truncated player frames have "
+            "unknown match status. This does not establish SC-003 or SC-010 and cannot authorize driving."
+        ),
+    }, indent=2, allow_nan=False))
+    return 0
+
+
+def _setup_coverage(evaluation_id: str, options_path: Path) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: setup database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        data = json.loads(options_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+        options = _parse_setup_options(data)
+        matrix = set(enumerate_setup_combinations(options))
+        with closing(open_database(path)) as connection:
+            connection.execute("BEGIN")
+            evaluation = load_setup_evaluation(connection, evaluation_id)
+            measurements = load_setup_measurements(connection, evaluation_id)
+            original = load_car_configuration(connection, evaluation.original_configuration_id)
+            configurations = tuple(
+                load_car_configuration(connection, config_id)
+                for config_id in sorted({item.configuration_id for item in measurements})
+            )
+        observed: list[SetupCombination] = []
+        recorded: list[dict[str, object]] = []
+        unmapped: list[dict[str, str]] = []
+        for configuration in configurations:
+            power = configuration.energy_settings.get("power_delivery")
+            aero = configuration.component_settings.get("aerodynamics")
+            tyres = configuration.component_settings.get("tyres_and_chassis")
+            if any(not isinstance(value, str) or not value.strip() for value in (power, aero, tyres)):
+                unmapped.append({
+                    "configuration_id": configuration.configuration_id,
+                    "reason": "setup choices missing or invalid",
+                })
+                continue
+            combination = SetupCombination(power, aero, tyres)
+            if combination not in matrix:
+                unmapped.append({
+                    "configuration_id": configuration.configuration_id,
+                    "reason": "setup choices outside the supplied option matrix",
+                })
+                continue
+            observed.append(combination)
+            recorded.append({
+                "configuration_id": configuration.configuration_id,
+                "combination": asdict(combination),
+                "measurement_ids": sorted(
+                    item.measurement_id for item in measurements
+                    if item.configuration_id == configuration.configuration_id
+                ),
+            })
+        coverage = setup_combination_coverage(options, observed)
+        comparison = (
+            compare_setups(
+                measurements, evaluation=evaluation, original_configuration=original,
+                configurations=configurations,
+            ) if measurements else None
+        )
+        output = json.dumps({
+            "evaluation": asdict(evaluation),
+            "coverage": asdict(coverage),
+            "recorded_configurations": recorded,
+            "unmapped_configurations": unmapped,
+            "measurements": [asdict(item) for item in measurements],
+            "comparison_status": "available" if comparison is not None else "no_measurements",
+            "comparison": asdict(comparison) if comparison is not None else None,
+            "warning": (
+                "Options are caller-supplied and not verified as free or available. Observed means at least "
+                "one record exists; it does not establish complete measurements, fitted status, usable "
+                "development levels or race performance. Unmapped configurations are listed separately; "
+                "the provisional comparison uses the entire evaluation, including unmapped configurations."
+            ),
+        }, indent=2, allow_nan=False)
+    except (OSError, UnicodeError, LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot report setup coverage: {error}", file=sys.stderr)
+        return 2
+    print(output)
     return 0
 
 
@@ -359,13 +534,12 @@ def _plan_experiment(manifest_path: Path) -> int:
             raise ValueError("Experiment manifest has missing or unrecognized fields.")
         dimensions = ("power_delivery", "aerodynamics", "tyres_and_chassis")
         options_data, candidate_data = data["options"], data["candidate"]
+        options = _parse_setup_options(options_data)
         if (
-            not isinstance(options_data, dict) or set(options_data) != set(dimensions)
-            or not isinstance(candidate_data, dict) or set(candidate_data) != set(dimensions)
-            or any(not isinstance(options_data[field], list) for field in dimensions)
+            not isinstance(candidate_data, dict) or set(candidate_data) != set(dimensions)
             or any(not isinstance(candidate_data[field], str) for field in dimensions)
         ):
-            raise ValueError("Options and candidate must provide all three setup dimensions.")
+            raise ValueError("Candidate must provide all three setup dimensions.")
         poor = data["candidate_previously_poor"]
         reason = data.get("retest_reason")
         if type(poor) is not bool:
@@ -380,10 +554,6 @@ def _plan_experiment(manifest_path: Path) -> int:
         candidate = SetupCombination(
             candidate_data["power_delivery"], candidate_data["aerodynamics"],
             candidate_data["tyres_and_chassis"],
-        )
-        options = SetupOptions(
-            options_data["power_delivery"], options_data["aerodynamics"],
-            options_data["tyres_and_chassis"],
         )
         with closing(open_database(path)) as connection:
             baseline = load_car_configuration(connection, baseline_id)
@@ -615,6 +785,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar=("TOP", "DIVIDER1", "DIVIDER2", "BOTTOM"),
         help="four calibrated lane boundaries in image pixels",
     )
+    benchmark_parser = commands.add_parser(
+        "benchmark-frame", help="time the experimental detector pipeline on one offline image"
+    )
+    benchmark_parser.add_argument("image", type=Path, help="path to a track-crop image")
+    benchmark_parser.add_argument(
+        "--lane-edges", type=int, nargs=4, required=True,
+        metavar=("TOP", "DIVIDER1", "DIVIDER2", "BOTTOM"),
+        help="four calibrated lane boundaries in image pixels",
+    )
+    benchmark_parser.add_argument(
+        "--iterations", type=int, required=True, help="measured repetitions, from 1 to 1000"
+    )
     player_parser = commands.add_parser(
         "inspect-player", help="find template appearance matches in an offline track crop"
     )
@@ -623,6 +805,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     player_parser.add_argument(
         "--threshold", type=float, required=True,
         help="minimum normalized correlation, greater than 0 and at most 1",
+    )
+    player_parser.add_argument(
+        "--lane-edges", type=int, nargs=4,
+        metavar=("TOP", "DIVIDER1", "DIVIDER2", "BOTTOM"),
+        help="optional calibrated lane boundaries in image pixels",
     )
     perception_parser = commands.add_parser(
         "evaluate-perception", help="score supplied annotated moments offline"
@@ -636,6 +823,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--overlap", type=float, required=True,
         help="minimum horizontal intersection-over-union, greater than 0 and at most 1",
     )
+    player_measure_parser = commands.add_parser(
+        "measure-player", help="measure player appearance candidates on annotated offline track crops"
+    )
+    player_measure_parser.add_argument("sample", type=Path, help="path to player annotations JSON")
+    player_measure_parser.add_argument(
+        "--threshold", type=float, required=True, help="minimum normalized appearance correlation"
+    )
+    player_measure_parser.add_argument(
+        "--overlap", type=float, required=True, help="minimum two-dimensional intersection-over-union"
+    )
+    coverage_parser = commands.add_parser(
+        "setup-coverage", help="report recorded setup combinations against supplied options offline"
+    )
+    coverage_parser.add_argument("evaluation_id", help="saved setup evaluation identifier")
+    coverage_parser.add_argument("options", type=Path, help="local JSON file of caller-supplied options")
     comparison_parser = commands.add_parser(
         "compare-setups",
         help="compare saved controlled measurements offline",
@@ -707,14 +909,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.command == "inspect-frame":
             edges = arguments.lane_edges
             return _inspect_frame(arguments.image, (edges[0], edges[1], edges[2], edges[3]))
+        if arguments.command == "benchmark-frame":
+            edges = arguments.lane_edges
+            return _benchmark_frame(
+                arguments.image, (edges[0], edges[1], edges[2], edges[3]), arguments.iterations
+            )
         if arguments.command == "inspect-player":
-            return _inspect_player(arguments.image, arguments.template, arguments.threshold)
+            edges = arguments.lane_edges
+            return _inspect_player(
+                arguments.image, arguments.template, arguments.threshold,
+                (edges[0], edges[1], edges[2], edges[3]) if edges is not None else None,
+            )
         if arguments.command == "evaluate-perception":
             return _evaluate_perception(arguments.sample)
         if arguments.command == "measure-detector":
             return _measure_detector(arguments.sample, arguments.overlap)
+        if arguments.command == "measure-player":
+            return _measure_player(arguments.sample, arguments.threshold, arguments.overlap)
         if arguments.command == "compare-setups":
             return _compare_setups(arguments.evaluation_id)
+        if arguments.command == "setup-coverage":
+            return _setup_coverage(arguments.evaluation_id, arguments.options)
         if arguments.command == "plan-experiment":
             return _plan_experiment(arguments.manifest)
         if arguments.command == "experiment-summary":

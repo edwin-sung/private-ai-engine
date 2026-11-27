@@ -4,15 +4,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import TypeGuard
+from typing import Literal, TypeGuard
 
 import cv2
 import numpy as np
 
 from formula_e_agent.perception.game_state import TrackDetection
 from formula_e_agent.perception.recognizer import (
+    PlayerAppearanceMatches,
     find_possible_barriers,
     find_possible_cones,
+    find_possible_player_appearances,
+    find_possible_player_lane,
     find_possible_surge_strips,
     find_possible_tyres,
 )
@@ -67,6 +70,36 @@ class MeasuredFrame:
     annotations: tuple[TrackDetection, ...]
     detections: tuple[TrackDetection, ...]
     comparison: DetectionComparison
+
+
+@dataclass(frozen=True)
+class PlayerLaneEvaluation:
+    lane_edges: tuple[int, int, int, int]
+    expected_lane: int | None
+    candidate_lane: int | None
+    status: Literal["correct", "incorrect", "unknown", "not_applicable"]
+
+
+@dataclass(frozen=True)
+class MeasuredPlayerFrame:
+    id: str
+    player: tuple[int, int, int, int] | None
+    appearance: PlayerAppearanceMatches
+    status: Literal["matched", "missed", "ambiguous", "absent", "unknown_truncated"]
+    overlapping_candidates: tuple[int, ...]
+    false_positive_candidates: tuple[int, ...]
+    lane_evaluation: PlayerLaneEvaluation | None
+
+
+def _read_sample_image(base_path: Path, image_name: str, label: str) -> np.ndarray:
+    encoded = (base_path / image_name).read_bytes()
+    try:
+        image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error as error:
+        raise ValueError(f"Cannot decode image for {label}.") from error
+    if image is None:
+        raise ValueError(f"Cannot decode image for {label}.")
+    return image
 
 
 def _valid_interval(item: TrackDetection, width: int) -> bool:
@@ -166,13 +199,7 @@ def measure_detector(data: object, *, base_path: Path, minimum_overlap: float) -
         ):
             raise ValueError("Frame identifier, image, lane edges or annotations are invalid.")
         seen.add(frame_id)
-        encoded = (base_path / image_name).read_bytes()
-        try:
-            image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
-        except cv2.error as error:
-            raise ValueError(f"Cannot decode image for frame {frame_id}.") from error
-        if image is None:
-            raise ValueError(f"Cannot decode image for frame {frame_id}.")
+        image = _read_sample_image(base_path, image_name, f"frame {frame_id}")
         expected: list[TrackDetection] = []
         for annotation in annotations:
             if not isinstance(annotation, dict) or set(annotation) != {"lane", "left_x", "right_x"}:
@@ -186,6 +213,118 @@ def measure_detector(data: object, *, base_path: Path, minimum_overlap: float) -
             expected, candidates, width=image.shape[1], minimum_overlap=minimum_overlap
         )
         results.append(MeasuredFrame(frame_id, tuple(expected), candidates, comparison))
+    return tuple(results)
+
+
+def measure_player_appearance(
+    data: object, *, base_path: Path, threshold: float, minimum_overlap: float
+) -> tuple[MeasuredPlayerFrame, ...]:
+    """Compare appearance candidates with supplied player boxes, not identity or lane safety."""
+    if (
+        isinstance(minimum_overlap, bool)
+        or not isinstance(minimum_overlap, (int, float))
+        or not math.isfinite(minimum_overlap)
+        or not 0 < minimum_overlap <= 1
+    ):
+        raise ValueError("Minimum overlap must be greater than zero and at most one.")
+    if not isinstance(data, dict) or set(data) != {"template", "frames"}:
+        raise ValueError("A player sample requires template and frames.")
+    template_name, frames = data["template"], data["frames"]
+    if not isinstance(template_name, str) or not template_name or template_name != template_name.strip():
+        raise ValueError("A valid template image path is required.")
+    if not isinstance(frames, list) or not frames:
+        raise ValueError("A nonempty array of frames is required.")
+    template = _read_sample_image(base_path, template_name, "template")
+    results: list[MeasuredPlayerFrame] = []
+    seen: set[str] = set()
+    for frame in frames:
+        if not isinstance(frame, dict) or set(frame) not in (
+            {"id", "image", "player"},
+            {"id", "image", "player", "lane_edges", "expected_lane"},
+        ):
+            raise ValueError("Each frame requires id, image and player, with optional lane edges and expected lane.")
+        frame_id, image_name, player = frame["id"], frame["image"], frame["player"]
+        if (
+            not isinstance(frame_id, str) or not frame_id or frame_id != frame_id.strip()
+            or frame_id in seen
+            or not isinstance(image_name, str) or not image_name or image_name != image_name.strip()
+        ):
+            raise ValueError("Frame identifier or image path is invalid.")
+        seen.add(frame_id)
+        image = _read_sample_image(base_path, image_name, f"frame {frame_id}")
+        box: tuple[int, int, int, int] | None = None
+        if player is not None:
+            if (
+                not isinstance(player, list) or len(player) != 4
+                or any(type(value) is not int for value in player)
+                or not 0 <= player[0] < player[2] <= image.shape[1]
+                or not 0 <= player[1] < player[3] <= image.shape[0]
+            ):
+                raise ValueError("Player annotation must be a valid image bounding box or null.")
+            box = (player[0], player[1], player[2], player[3])
+        lane_edges: tuple[int, int, int, int] | None = None
+        expected_lane: int | None = None
+        candidate_lane: int | None = None
+        if "lane_edges" in frame:
+            edges, expected = frame["lane_edges"], frame["expected_lane"]
+            if (
+                not isinstance(edges, list) or len(edges) != 4
+                or any(type(edge) is not int for edge in edges)
+                or (box is None and expected is not None)
+                or (box is not None and not _lane(expected))
+            ):
+                raise ValueError("Lane edges and expected lane are invalid for the player annotation.")
+            lane_edges = (edges[0], edges[1], edges[2], edges[3])
+            expected_lane = expected
+            lane_candidate = find_possible_player_lane(image, template, threshold=threshold, lane_edges=lane_edges)
+            appearance = lane_candidate.appearance
+            candidate_lane = lane_candidate.candidate_lane
+        else:
+            appearance = find_possible_player_appearances(image, template, threshold=threshold)
+        overlapping: list[int] = []
+        false_positives: list[int] = []
+        for index, match in enumerate(appearance.matches):
+            overlap = 0.0
+            if box is not None:
+                left, top, right, bottom = box
+                intersection = (
+                    max(0, min(right, match.right_x) - max(left, match.left_x))
+                    * max(0, min(bottom, match.bottom_y) - max(top, match.top_y))
+                )
+                union = ((right - left) * (bottom - top)
+                         + (match.right_x - match.left_x) * (match.bottom_y - match.top_y)
+                         - intersection)
+                overlap = intersection / union
+            if overlap >= minimum_overlap:
+                overlapping.append(index)
+            else:
+                false_positives.append(index)
+        status: Literal["matched", "missed", "ambiguous", "absent", "unknown_truncated"]
+        if box is None:
+            status = "absent"
+        elif appearance.truncated:
+            status = "unknown_truncated"
+        elif len(overlapping) == 1:
+            status = "matched"
+        elif not overlapping:
+            status = "missed"
+        else:
+            status = "ambiguous"
+        lane_evaluation = None
+        if lane_edges is not None:
+            lane_status: Literal["correct", "incorrect", "unknown", "not_applicable"]
+            if box is None:
+                lane_status = "not_applicable"
+            elif candidate_lane is None:
+                lane_status = "unknown"
+            elif status == "matched" and candidate_lane == expected_lane:
+                lane_status = "correct"
+            else:
+                lane_status = "incorrect"
+            lane_evaluation = PlayerLaneEvaluation(lane_edges, expected_lane, candidate_lane, lane_status)
+        results.append(MeasuredPlayerFrame(
+            frame_id, box, appearance, status, tuple(overlapping), tuple(false_positives), lane_evaluation
+        ))
     return tuple(results)
 
 

@@ -29,6 +29,12 @@ class PlayerAppearanceMatches:
     truncated: bool
 
 
+@dataclass(frozen=True)
+class PossiblePlayerLane:
+    appearance: PlayerAppearanceMatches
+    candidate_lane: int | None
+
+
 def _validate_bgr_image(image: NDArray[np.uint8], label: str) -> None:
     if (
         not isinstance(image, np.ndarray)
@@ -41,12 +47,7 @@ def _validate_bgr_image(image: NDArray[np.uint8], label: str) -> None:
         raise ValueError(f"{label} must be a non-empty BGR uint8 image.")
 
 
-def _track_hsv(
-    image: NDArray[np.uint8],
-    lane_edges: tuple[int, int, int, int],
-) -> tuple[NDArray[np.uint8], tuple[float, ...]]:
-    _validate_bgr_image(image, "Track image")
-    height = image.shape[0]
+def _validate_lane_edges(lane_edges: tuple[int, int, int, int], height: int) -> None:
     if (
         len(lane_edges) != 4
         or any(type(edge) is not int for edge in lane_edges)
@@ -54,6 +55,14 @@ def _track_hsv(
     ):
         raise ValueError("Four ordered lane boundaries must be within the track image.")
 
+
+def _track_hsv(
+    image: NDArray[np.uint8],
+    lane_edges: tuple[int, int, int, int],
+) -> tuple[NDArray[np.uint8], tuple[float, ...]]:
+    _validate_bgr_image(image, "Track image")
+    height = image.shape[0]
+    _validate_lane_edges(lane_edges, height)
     normalized = cv2.resize(image, (_REFERENCE_WIDTH, _REFERENCE_HEIGHT))
     hsv = cv2.cvtColor(normalized, cv2.COLOR_BGR2HSV)
     return hsv, tuple(edge * _REFERENCE_HEIGHT / height for edge in lane_edges)
@@ -94,6 +103,8 @@ def find_possible_player_appearances(
             max(0, y - y_radius):min(scores.shape[0], y + y_radius + 1),
             max(0, x - x_radius):min(scores.shape[1], x + x_radius + 1),
         ] = -1
+
+
 def _lane_for_bounds(y: int, height: int, edges: tuple[float, ...]) -> int | None:
     return next(
         (
@@ -103,6 +114,24 @@ def _lane_for_bounds(y: int, height: int, edges: tuple[float, ...]) -> int | Non
         ),
         None,
     )
+
+
+def find_possible_player_lane(
+    image: NDArray[np.uint8],
+    template: NDArray[np.uint8],
+    *,
+    threshold: float,
+    lane_edges: tuple[int, int, int, int],
+) -> PossiblePlayerLane:
+    """Map one reported appearance candidate, not an identified player or safe lane."""
+    _validate_bgr_image(image, "Track image")
+    _validate_lane_edges(lane_edges, image.shape[0])
+    appearance = find_possible_player_appearances(image, template, threshold=threshold)
+    lane = None
+    if not appearance.truncated and len(appearance.matches) == 1:
+        match = appearance.matches[0]
+        lane = _lane_for_bounds(match.top_y, match.bottom_y - match.top_y, lane_edges)
+    return PossiblePlayerLane(appearance, lane)
 
 
 def _merge_tyre_candidates(
