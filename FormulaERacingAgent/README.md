@@ -26,6 +26,9 @@ organiser permission and explicit owner enablement. See the
 [technical plan](../specs/001-formula-e-racing-agent/plan.md), and
 [developer quickstart](../specs/001-formula-e-racing-agent/quickstart.md).
 
+The text-based catalogue screen detector does not establish that a race is running: charge and distance
+text alone are insufficient evidence. Unknown screens cannot authorize input.
+
 The capture foundation includes a newest-frame buffer that rejects frames aged 100 ms or more when supplied a
 verified monotonic capture time, plus a scaled track crop. A separate CDP screencast source provides
 observation-only frames and has been tested on an isolated synthetic Edge page. It exposes receipt time and the
@@ -34,8 +37,9 @@ and cannot authorize driving until capture freshness is independently verified.
 
 The offline run guard requires caller-supplied foreground, run-consent and capture-freshness assertions. It
 does not independently verify them, revoke consent or release keys; it is not connected to game control.
-A separate Windows native identity probe has mocked tests but has not been validated against or bound to the
-game window. Its point-in-time result alone cannot authorize an action.
+A separate Windows native identity probe and activation request have mocked tests but have not been validated
+against or bound to the game window. Activation checks identity before requesting foreground and checks it again
+afterwards; neither check is atomic with activation or a later action, and neither can authorize driving.
 An offline consent helper can save a run- and window-bound confirmation before returning a mocked grant, and
 revoke it before recording a release. A failed release write leaves the in-memory grant revoked and can be
 retried. Persisted records are audit evidence, not reusable grants. The database timestamp safeguards require
@@ -48,12 +52,17 @@ adapter.
 An additional mockable sequential wrapper combines the recorded grant, a native-window probe and the key
 boundary. On a detected safety denial, safety-read failure or explicit stop it revokes the grant before
 attempting key release, then records the release. Failed cleanup and recording are reported and can be retried.
+An invalid stop reason also triggers a safety stop and is reported as an error.
 It checks focus only at the time of each call,
 relies on caller-supplied screen, freshness and other safety facts, and cannot guarantee atomic focus or consent
 checks before a key press. It has no continuous monitoring or live keyboard adapter and must not authorize driving.
 An offline lifecycle applies the guard before the avoid-first planner and permanently stops that simulated run
 after a denied check, unknown forecast, interruption or evaluation error. It only returns proposed decisions;
 it has no keyboard, game connection, continuous monitor or real consent integration.
+An offline control simulation combines this planner, recorded consent and mocked window checks with an
+in-memory keyboard that cannot send real keys. It requires a running race record, records proposals and explicitly
+simulated, blocked or stopped outcomes, and stops on a hit, interruption, denied check or recording failure. Its safety facts and observations
+are caller-supplied; this is not a live-control loop or evidence of safe driving.
 An optional offline wrapper records successfully evaluated lifecycle steps as **proposals**, not delivered
 actions. It records ordinary evaluation exceptions as failed evaluations and re-raises them; if recording also
 fails, both errors are reported. A recording failure stops that lifecycle.
@@ -105,13 +114,15 @@ The offline `rank-races` command reports stored clean verified races by distance
 identifies the fastest verified full-route finish. It reports excluded records and rejects mixed route targets.
 It can filter by experiment, configuration and policy; matching targets and experiment links do not prove that
 conditions are comparable. No race results are invented.
-The offline `evaluate-policy` command evaluates an explicitly supplied set of attempt IDs for one policy and
-configuration. Every known started attempt contributes to the denominator, even after a hit or interruption;
-unknown start times leave the rate unknown. It neither selects a representative set nor establishes learning.
-With `--save`, it stores the evaluation, selected race facts and rule version as a point-in-time snapshot;
+The offline `evaluate-policy` command evaluates explicitly supplied attempt IDs, or `--all-attempts` for every
+recorded attempt of one policy and configuration. Every known started attempt contributes to the denominator,
+even after a hit or interruption; unknown start times leave the rate unknown. It does not establish that the
+database contains every actual attempt, that the data is representative, or that the policy has learned.
+With `--save`, it stores the evaluation, selection mode, selected race facts and rule version as a point-in-time snapshot;
 `policy-history` lists snapshots and the policy's ancestry. Later edits to race records do not change saved evidence. This does not capture
 all race conditions or establish that snapshots are comparable. Policy metadata, training-run counts and parent
-references can also be stored and reloaded locally; learning is not implemented.
+references can also be stored and reloaded locally; learning is not implemented. Older snapshots without selection
+metadata report an unknown selection mode. The stored mode is not independent proof that all actual attempts were recorded.
 The offline `compare-policy-snapshots` command compares two explicitly chosen saved evaluations, replaying their
 evidence and rejecting different configuration IDs, route targets or evaluation methods. It reports rate and
 best-distance differences, and a best-time difference only when both best distances are equal. Unknown values
@@ -426,6 +437,19 @@ These are snapshot benchmarks, not guaranteed future ranks or theoretical perfor
 did not finish; 143.0 s is the observed full-route benchmark. The board shows current development, not the setup
 or development used for the run, and does not establish whether a run was hit-free. Test driving and free setup
 first; the development required to finish remains unverified.
+
+### Validation status
+
+- **SC-003 and SC-010: unverified.** Independent perception accuracy, in-run throughput and action freshness
+  have not been established; offline detector timings do not establish them.
+- **SC-004: blocked.** Keyboard delivery, restart behaviour and the baseline clean-run rate over at least
+  20 attempts have not been verified.
+- **SC-005: unverified.** No authorised final-policy evaluation establishes 90% clean runs over at least
+  20 attempts.
+- **SC-006: unverified.** No authorised comparable results establish a 10% distance or full-route time
+  improvement over the baseline.
+
+Live driving and restart remain disabled pending the documented permission, consent and safety gates.
 
 ## Planned game observation
 

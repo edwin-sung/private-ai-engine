@@ -238,8 +238,10 @@ Named version of a driving policy and its evaluated performance.
 
 ### PolicyEvaluationSnapshot
 
-Point-in-time result for an explicitly selected attempt set. Saving is opt-in and does not update the policy's
-aggregate fields or imply learning.
+Point-in-time result for an explicitly selected attempt set or all matching recorded attempts at evaluation time.
+Saving is opt-in and does not update the policy's aggregate fields or imply learning. A snapshot retains its
+attempt IDs and evidence. New snapshots also record whether selection was explicit or all-recorded; older
+snapshots have an unknown selection mode.
 
 | Field | Type | Rules |
 |-------|------|-------|
@@ -248,7 +250,7 @@ aggregate fields or imply learning.
 | configuration_id | identifier | References `CarConfiguration` |
 | created_at | timestamp | Timezone-aware, normalized to UTC |
 | method_version | text | Identifies the evaluation rules used |
-| evaluation | structured data | Selected IDs, denominator, unknown starts, clean count, rate and ranking |
+| evaluation | structured data | Selection mode when recorded, selected IDs, denominator, unknown starts, clean count, rate and ranking |
 | attempt_evidence | structured data | Selected race fields used by the evaluation, captured at evaluation time |
 
 Saved evidence remains unchanged if the original race records are later edited. It does not record every race

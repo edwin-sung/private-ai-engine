@@ -418,8 +418,6 @@ def detect_screen(text: str) -> GameScreen:
         return GameScreen.HOME
     if "garage" in normalized:
         return GameScreen.GARAGE
-    if "charge" in normalized and "distance" in normalized:
-        return GameScreen.RUNNING
     return GameScreen.UNKNOWN
 
 

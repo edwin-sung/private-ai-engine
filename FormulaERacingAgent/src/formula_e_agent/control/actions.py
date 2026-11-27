@@ -229,7 +229,14 @@ class RecordedGuardedInput:
 
     def stop(self, reason: Literal["run_ended", "owner_withdrew", "safety_stop"]) -> None:
         if reason not in ("run_ended", "owner_withdrew", "safety_stop"):
-            raise ValueError("Invalid control stop reason.")
+            error = ValueError("Invalid control stop reason.")
+            try:
+                self.stop("safety_stop")
+            except BaseException as stop_error:
+                raise BaseExceptionGroup(
+                    "Invalid stop reason and safety stop both failed.", [error, stop_error]
+                ) from None
+            raise error
         self._grant.release_if_active(reason)
         try:
             self._input.stop()

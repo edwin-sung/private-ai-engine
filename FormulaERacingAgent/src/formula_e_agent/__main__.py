@@ -656,7 +656,7 @@ def _create_experiment_candidate(experiment_id: str) -> int:
 
 
 def _evaluate_policy(
-    policy: str, configuration: str, attempts: Sequence[str], *, save: bool = False
+    policy: str, configuration: str, attempts: Sequence[str] | None, *, save: bool = False
 ) -> int:
     path = default_database_path()
     if not path.is_file():
@@ -669,7 +669,9 @@ def _evaluate_policy(
                     connection, policy, configuration, attempts,
                     snapshot_id=str(uuid4()), created_at=datetime.now(timezone.utc).isoformat(),
                 )
-                evaluation = snapshot.evaluation
+                evaluation = {
+                    key: value for key, value in snapshot.evaluation.items() if key != "selection"
+                }
             else:
                 snapshot = None
                 evaluation = asdict(evaluate_policy_attempts(
@@ -680,8 +682,12 @@ def _evaluate_policy(
         return 2
     output = {
         "status": "available" if evaluation["clean_run_rate"] is not None else "unknown_rate",
+        "selection": "all_recorded" if attempts is None else "explicit",
         "evaluation": evaluation,
-        "warning": "Evaluation covers only the explicitly selected attempts and does not prove comparable conditions.",
+        "warning": (
+            "Evaluation covers the recorded attempts selected at this point in time; missing records, "
+            "comparable conditions and representative sampling are not established."
+        ),
     }
     if snapshot is not None:
         output["snapshot_id"] = snapshot.snapshot_id
@@ -879,11 +885,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--tolerance-km", type=float, required=True, help="maximum route-distance difference in game-km"
     )
     policy_parser = commands.add_parser(
-        "evaluate-policy", help="evaluate an explicit set of recorded attempts offline"
+        "evaluate-policy", help="evaluate selected or all recorded attempts offline"
     )
     policy_parser.add_argument("policy", help="policy version identifier")
     policy_parser.add_argument("configuration", help="configuration identifier")
-    policy_parser.add_argument("attempts", nargs="+", help="selected race identifiers")
+    policy_parser.add_argument("attempts", nargs="*", help="selected race identifiers")
+    policy_parser.add_argument(
+        "--all-attempts", action="store_true", help="include all recorded attempts for this policy and configuration"
+    )
     policy_parser.add_argument(
         "--save", action="store_true", help="save a point-in-time evaluation and its evidence"
     )
@@ -945,8 +954,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.command == "compare-layouts":
             return _compare_layouts(arguments.first, arguments.second, arguments.tolerance_km)
         if arguments.command == "evaluate-policy":
+            if bool(arguments.attempts) == arguments.all_attempts:
+                print("formula-e-agent: choose either attempt identifiers or --all-attempts.", file=sys.stderr)
+                return 2
             return _evaluate_policy(
-                arguments.policy, arguments.configuration, arguments.attempts, save=arguments.save
+                arguments.policy, arguments.configuration,
+                None if arguments.all_attempts else arguments.attempts, save=arguments.save
             )
         if arguments.command == "policy-history":
             return _policy_history(arguments.policy)

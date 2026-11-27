@@ -1,3 +1,4 @@
+import json
 import sqlite3
 
 import pytest
@@ -6,6 +7,7 @@ from formula_e_agent.experiments.runner import (
     compare_policy_snapshots,
     evaluate_policy_attempts,
     record_policy_evaluation,
+    replay_policy_snapshot,
 )
 from formula_e_agent.persistence.database import open_database
 from formula_e_agent.persistence.repository import (
@@ -59,6 +61,93 @@ def test_fixed_attempts_include_unsuccessful_started_runs_in_denominator(databas
     assert result.clean_runs == 1
     assert result.clean_run_rate == 0.25
     assert [race.race_id for race in result.ranking.ranked] == ["clean"]
+
+
+def test_all_attempts_include_failures_and_unknown_starts_without_other_policies(database):
+    save_car_configuration(database, CarConfiguration(
+        "other-config", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+    ))
+    insert_attempt(database, "clean")
+    insert_attempt(database, "hit", reason="ended_after_hit", hits=1)
+    insert_attempt(database, "invalid", status="invalid", reason=None, verified=0, hits=None)
+    insert_attempt(database, "unknown", started=False)
+    insert_attempt(database, "other-policy", policy="policy-2")
+    insert_attempt(database, "other-configuration")
+    database.execute(
+        "UPDATE races SET configuration_id = 'other-config' WHERE race_id = 'other-configuration'"
+    )
+    result = evaluate_policy_attempts(database, "policy-1", "config", None)
+    assert result.attempt_ids == ("clean", "hit", "invalid", "unknown")
+    assert result.started_attempts == 3
+    assert result.unknown_start_attempts == 1
+    assert result.clean_runs == 1
+    assert result.clean_run_rate is None
+
+
+def test_all_attempts_empty_and_mixed_route_targets_remain_unavailable(database):
+    assert evaluate_policy_attempts(database, "policy-1", "config", None).clean_run_rate is None
+    insert_attempt(database, "first")
+    insert_attempt(database, "different")
+    database.execute("UPDATE races SET target_distance = 1500 WHERE race_id = 'different'")
+    with pytest.raises(ValueError, match="target"):
+        evaluate_policy_attempts(database, "policy-1", "config", None)
+
+
+def test_all_attempts_snapshot_preserves_evidence_at_evaluation_time(database):
+    insert_attempt(database, "clean")
+    insert_attempt(database, "hit", reason="ended_after_hit", hits=1)
+    snapshot = record_policy_evaluation(
+        database, "policy-1", "config", None,
+        snapshot_id="all", created_at="2026-11-26T01:00:00+00:00",
+    )
+    insert_attempt(database, "later", status="invalid", reason=None, verified=0)
+    assert snapshot.evaluation["attempt_ids"] == ["clean", "hit"]
+    assert snapshot.evaluation["clean_run_rate"] == 0.5
+    assert snapshot.evaluation["selection"] == "all_recorded"
+    assert evaluate_policy_attempts(database, "policy-1", "config", None).clean_run_rate == pytest.approx(1 / 3)
+
+
+def test_snapshot_selection_is_preserved_and_legacy_selection_is_unknown(database):
+    insert_attempt(database, "clean")
+    for selection, snapshot_id in ((None, "all"), (("clean",), "explicit")):
+        record_policy_evaluation(
+            database, "policy-1", "config", selection, snapshot_id=snapshot_id,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    snapshots = load_policy_evaluation_snapshots(database, "policy-1")
+    assert [snapshot.evaluation["selection"] for snapshot in snapshots] == ["all_recorded", "explicit"]
+    assert [item.selection for item in load_policy_progress(database, "policy-1", "config").snapshots] == [
+        "all_recorded", "explicit",
+    ]
+    assert compare_policy_snapshots(database, "all", "explicit").baseline_selection == "all_recorded"
+    assert compare_policy_snapshots(database, "all", "explicit").candidate_selection == "explicit"
+
+    legacy_evaluation = dict(snapshots[0].evaluation)
+    del legacy_evaluation["selection"]
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET evaluation_json = ? WHERE snapshot_id = 'all'",
+        (json.dumps(legacy_evaluation),),
+    )
+    legacy = load_policy_evaluation_snapshots(database, "policy-1")[0]
+    assert replay_policy_snapshot(legacy)[0].clean_run_rate == 1
+    assert load_policy_progress(database, "policy-1", "config").snapshots[0].selection is None
+    assert compare_policy_snapshots(database, "all", "explicit").baseline_selection is None
+
+
+@pytest.mark.parametrize("selection", ["everything", None, [], False])
+def test_snapshot_replay_rejects_invalid_selection_metadata(database, selection):
+    insert_attempt(database, "clean")
+    snapshot = record_policy_evaluation(
+        database, "policy-1", "config", None, snapshot_id="snapshot",
+        created_at="2026-11-26T01:00:00+00:00",
+    )
+    invalid = dict(snapshot.evaluation, selection=selection)
+    database.execute(
+        "UPDATE policy_evaluation_snapshots SET evaluation_json = ? WHERE snapshot_id = 'snapshot'",
+        (json.dumps(invalid),),
+    )
+    with pytest.raises(ValueError, match="selection"):
+        load_policy_progress(database, "policy-1", "config")
 
 
 def test_empty_or_unknown_start_does_not_invent_clean_rate(database):

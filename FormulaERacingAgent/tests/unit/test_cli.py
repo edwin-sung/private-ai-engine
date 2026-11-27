@@ -15,6 +15,7 @@ from formula_e_agent.persistence.repository import (
     SetupEvaluation,
     SetupMeasurement,
     load_game_catalogue,
+    load_policy_evaluation_snapshots,
     save_car_configuration,
     save_road_feature_observation,
     save_setup_evaluation,
@@ -769,12 +770,14 @@ def test_evaluate_policy_uses_explicit_attempts_and_reports_unknown_rate(monkeyp
     assert [item["policy_version_id"] for item in history["ancestry"]] == ["policy"]
     saved = next(item for item in history["snapshots"] if item["snapshot_id"] == snapshot_id)
     assert saved["evaluation"]["clean_run_rate"] == 0
+    assert saved["evaluation"]["selection"] == "explicit"
     assert saved["attempt_evidence"][0]["race_id"] == "attempt"
     assert "comparable" in history["warning"]
     assert cli.main(["compare-policy-snapshots", unknown_snapshot_id, snapshot_id]) == 0
     comparison = json.loads(capsys.readouterr().out)
     assert comparison["comparison"]["baseline"]["clean_run_rate"] is None
     assert comparison["comparison"]["clean_run_rate_delta"] is None
+    assert comparison["comparison"]["candidate_selection"] == "explicit"
     assert "overlap" in comparison["warning"]
     assert cli.main(["compare-policy-snapshots", snapshot_id, "missing"]) == 2
     assert "not found" in capsys.readouterr().err
@@ -782,7 +785,50 @@ def test_evaluate_policy_uses_explicit_attempts_and_reports_unknown_rate(monkeyp
     progress = json.loads(capsys.readouterr().out)
     assert len(progress["progress"]["snapshots"]) == 2
     assert progress["progress"]["snapshots"][0]["average_verified_distance"] is None
+    assert all(item["selection"] == "explicit" for item in progress["progress"]["snapshots"])
     assert "overlap" in progress["warning"]
+
+
+def test_evaluate_policy_can_include_all_recorded_attempts(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "policy-all.sqlite3"
+    connection = open_database(database_path)
+    save_car_configuration(connection, CarConfiguration(
+        "config", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+    ))
+    connection.execute(
+        """INSERT INTO policy_versions (policy_version_id, version, created_at, method)
+           VALUES ('policy', 'v1', '2026-11-26T00:00:00+00:00', 'rules')"""
+    )
+    connection.executemany(
+        """INSERT INTO races (race_id, configuration_id, policy_version_id, target_distance,
+                              status, started_at)
+           VALUES (?, 'config', 'policy', 1480, 'interrupted', ?)""",
+        [("started", "2026-11-26T00:00:00+00:00"), ("unknown", None)],
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+
+    assert cli.main(["evaluate-policy", "policy", "config", "--all-attempts", "--save"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["selection"] == "all_recorded"
+    assert result["evaluation"]["attempt_ids"] == ["started", "unknown"]
+    assert result["evaluation"]["unknown_start_attempts"] == 1
+    assert result["snapshot_id"]
+    connection = open_database(database_path)
+    try:
+        snapshots = load_policy_evaluation_snapshots(connection, "policy")
+        assert [item["race_id"] for item in snapshots[0].attempt_evidence] == ["started", "unknown"]
+        assert snapshots[0].evaluation["selection"] == "all_recorded"
+    finally:
+        connection.close()
+
+    assert cli.main(["policy-progress", "policy", "config"]) == 0
+    assert json.loads(capsys.readouterr().out)["progress"]["snapshots"][0]["selection"] == "all_recorded"
+    assert cli.main(["evaluate-policy", "policy", "config", "started", "--all-attempts"]) == 2
+    assert "either" in capsys.readouterr().err.lower()
+    assert cli.main(["evaluate-policy", "policy", "config"]) == 2
+    assert "either" in capsys.readouterr().err.lower()
 
 
 def test_policy_history_reports_missing_database_or_policy(monkeypatch, capsys, tmp_path):

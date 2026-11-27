@@ -71,6 +71,8 @@ navigation label; running-state recognition remains incomplete and must not be u
 Component levels, full option descriptions and complete scoring details remain missing; live catalogue coverage
 needs confirmation before the tasks can be completed. A supervised read-only inspection covered Garage
 Performance and Setup and the first two guide screens, but did not compare live command output (T011).
+The text-based catalogue detector no longer treats generic charge and distance text as evidence of a running
+race; an otherwise unrecognized screen remains unknown.
 
 **Checkpoint**: The offline catalogue is functional; live coverage is reported only after T011 is actually done.
 
@@ -84,9 +86,9 @@ provisional reasoning, owner approval, restoration on failure, and distance-firs
 
 ### Tests
 
-- [ ] T012 [P] [US2] Write failing tests for visible fitted/candidate measurement parsing, all 27 combinations, units, missing values and separate development-tier previews in `FormulaERacingAgent/tests/unit/test_setup_measurements.py`.
+- [X] T012 [P] [US2] Write failing tests for visible fitted/candidate measurement parsing, all 27 combinations, units, missing values and separate development-tier previews in `FormulaERacingAgent/tests/unit/test_setup_measurements.py`.
 - [ ] T013 [P] [US2] Write failing tests for explainable provisional recommendations, incomplete measurements and verified-run confirmation in `FormulaERacingAgent/tests/unit/test_setup_recommender.py`.
-- [ ] T014 [P] [US2] Write failing mocked tests for preview versus saved choices, explicit approval, restoration on failure or cancellation, and restoration verification in `FormulaERacingAgent/tests/unit/test_setup_evaluation.py`.
+- [X] T014 [P] [US2] Write failing mocked tests for preview versus saved choices, explicit approval, restoration on failure or cancellation, and restoration verification in `FormulaERacingAgent/tests/unit/test_setup_evaluation.py`.
 - [ ] T015 [P] [US2] Write failing tests for single-variable comparisons, poor-setup retest rationale, experiment persistence and verified distance/time ranking in `FormulaERacingAgent/tests/unit/test_experiments.py`.
 
 ### Implementation
@@ -94,7 +96,7 @@ provisional reasoning, owner approval, restoration on failure, and distance-firs
 - [ ] T016 [US2] Add setup evaluation, measurement and recommendation entities, constraints and persistence in `FormulaERacingAgent/src/formula_e_agent/persistence/database.py` and `FormulaERacingAgent/src/formula_e_agent/persistence/repository.py`.
 - [ ] T017 [US2] Read the Garage's visible option labels, values, units and controlled measurements, separating fitted, candidate and unfitted development previews in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py`.
 - [ ] T018 [US2] Implement preview-first evaluation, owner approval before temporary saved changes, original-setup restoration on failure or cancellation, and visible restoration verification in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py`; do not purchase development.
-- [ ] T019 [US2] Implement an explainable, provisional comparison of observed measurements without inventing distance predictions or accepting missing data as zero in `FormulaERacingAgent/src/formula_e_agent/experiments/setup_recommender.py`.
+- [X] T019 [US2] Implement an explainable, provisional comparison of observed measurements without inventing distance predictions or accepting missing data as zero in `FormulaERacingAgent/src/formula_e_agent/experiments/setup_recommender.py`.
 - [ ] T020 [US2] Implement single-variable experiment selection, explicit repeat rationale and configuration/race links in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py` and `FormulaERacingAgent/src/formula_e_agent/persistence/repository.py`.
 - [ ] T021 [US2] Expose setup evidence, provisional recommendation and experiment summaries in `FormulaERacingAgent/src/formula_e_agent/__main__.py`, with no fitting without owner approval.
 
@@ -105,7 +107,7 @@ does not prove a setup outperformed alternatives: confirmation is an explicit ca
 comparative verified-run evaluation is not implemented. Offline tests cover reopening, references, numeric values,
 preview provenance, migration and immutable original evaluation and recommendation evidence. Setup-restoration verification remains unimplemented.
 
-**Partial T012/T017**: Offline helpers enumerate combinations from caller-supplied free-option labels, report
+**T012 and partial T017**: Offline helpers enumerate combinations from caller-supplied free-option labels, report
 observed versus unobserved configurations and parse controlled-test cells for the three observed acceleration,
 top-speed and charge-use labels. A read-only table reader is tested with mocks and an isolated synthetic Edge
 page; it has not been verified against the live game or exposed by the CLI. Recognized cells can be stored
@@ -117,13 +119,13 @@ The offline `setup-coverage` command maps measurement-linked configurations to a
 reports recorded and unobserved combinations, and identifies configurations with missing or out-of-matrix
 choices. A mapped record may be incomplete or an unfitted preview; the matrix itself is not game-verified.
 
-**Partial T013/T019/T021**: An offline Pareto comparison and `compare-setups` CLI expose controlled-test
+**T019 and partial T013/T021**: An offline Pareto comparison and `compare-setups` CLI expose controlled-test
 trade-offs, exclusions and recorded evaluation coverage. They require the original and each compared
 configuration to have matching known fitted development levels, reject preview/unknown development observations,
 and report incomplete or conflicting data. This only ranks the supplied subset on three tests; it does not
 produce a verified race recommendation or measure tow, strip, impact or lane-change effects.
 
-**Partial T014/T018**: An injected, mocked setup-evaluation workflow checks the original and selected candidates,
+**T014 and partial T018**: An injected, mocked setup-evaluation workflow checks the original and selected candidates,
 requires explicit approval before temporary saved changes, and verifies restoration even after failures or
 cancellation. Unexpected changes outside its expected state stop evaluation without deliberately overwriting
 them, including unexpected states during a failed or mismatched candidate apply. The check is not atomic and
@@ -267,10 +269,10 @@ explicit consent, fresh frames, input mapping, immediate stop and key release, a
 ### Tests
 
 - [ ] T030 [P] [US4] Write failing tests for native foreground activation and window/process identity, including denied activation and focus loss, in `FormulaERacingAgent/tests/unit/test_window_focus.py`.
-- [ ] T031 [P] [US4] Write failing tests for run-scoped owner consent naming the window and Up/Down/Space, denial, dismissal, timeout and revocation in `FormulaERacingAgent/tests/unit/test_owner_consent.py`.
-- [ ] T032 [P] [US4] Write failing tests for guarded key mapping, held-key release, stale frames and no input on pause or result screens in `FormulaERacingAgent/tests/unit/test_actions.py`.
-- [ ] T033 [P] [US4] Write failing tests for predicted lane/jump choices, obstacle avoidance and unsafe adjacent lanes in `FormulaERacingAgent/tests/unit/test_planner.py`.
-- [ ] T034 [P] [US4] Write failing mocked lifecycle tests for all independent permissions, focus/consent loss, hits, unknown restart behavior, interruption and decision records in `FormulaERacingAgent/tests/integration/test_driving_loop.py`.
+- [X] T031 [P] [US4] Write failing tests for run-scoped owner consent naming the window and Up/Down/Space, denial, dismissal, timeout and revocation in `FormulaERacingAgent/tests/unit/test_owner_consent.py`.
+- [X] T032 [P] [US4] Write failing tests for guarded key mapping, held-key release, stale frames and no input on pause or result screens in `FormulaERacingAgent/tests/unit/test_actions.py`.
+- [X] T033 [P] [US4] Write failing tests for predicted lane/jump choices, obstacle avoidance and unsafe adjacent lanes in `FormulaERacingAgent/tests/unit/test_planner.py`.
+- [X] T034 [P] [US4] Write failing mocked lifecycle tests for all independent permissions, focus/consent loss, hits, unknown restart behavior, interruption and decision records in `FormulaERacingAgent/tests/integration/test_driving_loop.py`.
 
 ### Implementation
 
@@ -278,7 +280,7 @@ explicit consent, fresh frames, input mapping, immediate stop and key release, a
 - [ ] T036 [US4] Implement explicit per-run owner confirmation, withdrawal and persisted confirmation/release records in `FormulaERacingAgent/src/formula_e_agent/control/owner_consent.py` and `FormulaERacingAgent/src/formula_e_agent/persistence/repository.py`.
 - [ ] T037 [US4] Extend `FormulaERacingAgent/src/formula_e_agent/control/run_guard.py` to require organiser permission, enabled automation, fresh frames, foreground identity, owner consent and safe running state for every action; revoke and release on loss.
 - [ ] T038 [US4] Implement guarded Up, Down and Space actions and held-key release in `FormulaERacingAgent/src/formula_e_agent/control/actions.py`; never send Space to a result screen.
-- [ ] T039 [US4] Implement an avoid-first predictive lane/jump planner in `FormulaERacingAgent/src/formula_e_agent/strategy/planner.py`.
+- [X] T039 [US4] Implement an avoid-first predictive lane/jump planner in `FormulaERacingAgent/src/formula_e_agent/strategy/planner.py`.
 - [ ] T040 [US4] Connect perception, guarded actions, decisions, terminal classification and fail-closed hit handling in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py`; do not enable automatic restart until its behavior and permission are verified.
 - [ ] T041 [US4] After organiser permission and owner approval only, verify keyboard delivery, restart behavior and the baseline clean-run rate over at least 20 attempts against SC-004 in `FormulaERacingAgent/README.md`; otherwise record these outcomes as blocked.
 
@@ -299,23 +301,23 @@ Process-image lookup was also checked against the local Python process. The prob
 game window, bound to the game tab, or used to activate a window. A mockable sequential wrapper uses the probe
 with the guard; a successful check is only a snapshot and cannot alone authorize a subsequent key press.
 
-**Partial T031/T036**: A mockable consent request names the run, window and Up/Down/Space controls, accepts only
+**T031 and partial T036**: A mockable consent request names the run, window and Up/Down/Space controls, accepts only
 an explicit affirmative response before the deadline, binds the grant to the run and full window identity, and
 supports one-way release. An offline wrapper persists confirmation before returning a grant and revokes before
 recording a release; failed release writes are explicit and retryable without reactivating the grant. Timestamp
 comparisons are timezone-aware, and initialized database connections protect linked race start times. Persisted
 records are not reusable grants. The synchronous adapter must enforce its own timeout. A sequential mock wrapper
 revokes consent before attempting key release on detected safety denial, safety-read failure or explicit stop,
-then records the release. No real confirmation UI or
+then records the release. An invalid stop reason also triggers a safety stop and is reported. No real confirmation UI or
 continuous focus-loss monitoring is implemented; this is not connected to driving.
 
-**Partial T033/T039**: An isolated avoid-first planner accepts caller-supplied lane-clearance, safe-entry,
+**T033/T039**: An isolated avoid-first planner accepts caller-supplied lane-clearance, safe-entry,
 collision-time and jump evidence, plus measured maneuver durations. It stops on unknown or conflicting facts,
 prefers a clear adjacent lane, and only proposes a jump when all jump facts are explicit and a surge strip is
 known absent. These are synthetic inputs: the current detectors cannot establish those facts, no maneuver
 durations are verified, and the planner is not connected to input or the game.
 
-**Partial T032/T038**: A mockable key boundary maps lane/jump actions to Up/Down/Space, checks the supplied
+**T032 and partial T038**: A mockable key boundary maps lane/jump actions to Up/Down/Space, checks the supplied
 guard on each request, releases held keys when a check fails and retries uncertain releases. When an input or
 safety failure and its cleanup both fail, both errors are reported without discarding the pending release.
 Safety denial, invalid action or input/release failure permanently stops that boundary, even if supplied
@@ -325,7 +327,7 @@ so it cannot satisfy immediate stop requirements or authorize driving.
 The separate recorded-consent wrapper combines these mockable pieces and preserves both input and recording
 failures, but cannot ensure focus or consent remains valid atomically until input is delivered.
 
-**Partial T034/T040**: A deterministic offline lifecycle applies the supplied safety context before the planner
+**T034 and partial T040**: A deterministic offline lifecycle applies the supplied safety context before the planner
 and latches a stop after denial, an uncertain plan, interruption or an evaluation error. Integration tests cover
 the independent guard gates and no resumption within that lifecycle. It does not send keys, refresh observations,
 monitor focus or consent, classify terminal races, or restart the game. An optional offline wrapper records each
@@ -333,6 +335,10 @@ successfully evaluated step as a proposal and ordinary evaluation exceptions as 
 the original exception. It latches a stop on recording failure and reports both errors if evaluation and
 recording fail. The repository can complete a decision outcome once, with finite numeric validation, UTC timestamps
 and transaction-safe writes. These records are not connected to live input.
+An offline simulation now joins the lifecycle, consent wrapper and decision persistence with a built-in
+in-memory keyboard. It requires a running race record, records simulated, blocked or stopped outcomes and
+latches on interruption, guard denial, hits or recording failures. Its observations and safety facts are supplied by the caller; it does not validate game
+perception or capture freshness, continuously monitor the game, send real input, or classify terminal races.
 Unknown frame ages can be stored without substituting a value; they continue to deny driving. Existing standard
 databases are migrated transactionally while preserving decision rows, links, indexes and triggers.
 
@@ -343,18 +349,20 @@ databases are migrated transactionally while preserving decision rows, links, in
 **Independent test**: Feed fixed attempts to two policy versions and verify denominators, ancestry, history and
 exclusion of hit, invalid, interrupted and unverified runs.
 
-- [ ] T042 [P] [US5] Write failing policy-version, reproducible evaluation, clean-run denominator and persistence tests in `FormulaERacingAgent/tests/unit/test_policy_metrics.py`.
+- [X] T042 [P] [US5] Write failing policy-version, reproducible evaluation, clean-run denominator and persistence tests in `FormulaERacingAgent/tests/unit/test_policy_metrics.py`.
 - [ ] T043 [US5] Persist policy ancestry, training runs and clean-run metrics in `FormulaERacingAgent/src/formula_e_agent/persistence/repository.py`.
-- [ ] T044 [US5] Evaluate policy versions from recorded attempts, counting every started attempt in the denominator, in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py`.
-- [ ] T045 [US5] Produce policy-history and progress reports in `FormulaERacingAgent/src/formula_e_agent/reporting/summaries.py` and expose them in `FormulaERacingAgent/src/formula_e_agent/__main__.py`.
+- [X] T044 [US5] Evaluate policy versions from recorded attempts, counting every started attempt in the denominator, in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py`.
+- [X] T045 [US5] Produce policy-history and progress reports in `FormulaERacingAgent/src/formula_e_agent/reporting/summaries.py` and expose them in `FormulaERacingAgent/src/formula_e_agent/__main__.py`.
 - [ ] T046 [US5] When authorised run evidence exists, evaluate the final policy on at least 20 attempts against the SC-005 90% clean-run target in `FormulaERacingAgent/README.md`; otherwise report the target as unverified.
 
-**Partial T042/T044/T045**: An offline evaluator and `evaluate-policy` command accept an explicit set of stored
-attempt IDs for one policy and configuration. Every known started attempt, including hits, interruptions and
+**T042/T044/T045**: An offline evaluator and `evaluate-policy` command accept an explicit set of stored
+attempt IDs or all recorded attempts for one policy and configuration. Every known started attempt, including hits, interruptions and
 invalid or unverified runs, contributes to the denominator. A missing or unparseable start leaves the rate
 unknown. With `--save`, the evaluator records a point-in-time snapshot of selected race facts, evaluation and
-rule version; `policy-history` lists saved snapshots and the selected policy's ancestry. The evaluator does not select attempts or demonstrate
-learning, and does not establish that the chosen attempts are representative or satisfy SC-005.
+rule version and selection mode; `policy-history` lists saved snapshots and the selected policy's ancestry.
+Older snapshots retain an unknown selection mode. All-recorded mode includes
+unknown starts and does not establish that all actual attempts were recorded. The evaluator does not demonstrate
+learning or establish that the attempts are representative or satisfy SC-005.
 The offline `compare-policy-snapshots` command replays and compares two selected saved evaluations, rejecting
 inconsistent evidence, different configurations or route targets, and unsupported methods. It reports explicit
 unknowns and exposes a time delta only for equal best distances. Matching records do not establish comparable

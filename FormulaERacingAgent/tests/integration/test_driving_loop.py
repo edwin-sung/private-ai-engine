@@ -12,7 +12,8 @@ from formula_e_agent.control.owner_consent import (
 )
 from formula_e_agent.control import owner_consent
 from formula_e_agent.control.window_focus import WindowIdentity
-from formula_e_agent.experiments.runner import OfflineDrivingLifecycle, record_offline_step
+from formula_e_agent.experiments import runner
+from formula_e_agent.experiments.runner import OfflineControlSimulation, OfflineDrivingLifecycle, record_offline_step
 from formula_e_agent.perception.game_state import GameScreen
 from formula_e_agent.persistence.database import open_database
 from formula_e_agent.persistence.repository import (
@@ -254,6 +255,35 @@ def test_safety_read_failure_revokes_consent_before_attempting_key_release(recor
     assert keyboard.events == [("down", "Up"), ("up", "Up")]
 
 
+def test_invalid_stop_reason_still_stops_and_records_safety_release(recorded_control):
+    database, confirmation, keyboard, _, control = recorded_control
+    assert control.hold("lane_up").allowed
+    with pytest.raises(ValueError, match="Invalid control stop reason"):
+        control.stop("invalid")
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert confirmation.confirmation_id is not None
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    assert not control.hold("jump").allowed
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_invalid_stop_reason_preserves_cleanup_failure(recorded_control):
+    _, confirmation, keyboard, _, control = recorded_control
+    assert control.hold("lane_up").allowed
+    keyboard.fail_release = True
+    with pytest.raises(ExceptionGroup) as error:
+        control.stop("invalid")
+    assert [str(item) for item in error.value.exceptions] == [
+        "Invalid control stop reason.", "key release failed",
+    ]
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    keyboard.fail_release = False
+    assert not control.hold("jump").allowed
+    assert keyboard.events == [("down", "Up"), ("up", "Up"), ("up", "Up")]
+
+
 def test_recorded_guard_reports_and_retries_key_and_consent_release_failures(
     recorded_control, monkeypatch
 ):
@@ -317,6 +347,195 @@ def lifecycle():
         horizon_seconds=2, lane_change_seconds=0.3,
         jump_response_seconds=0.2, safety_margin_seconds=0.1,
     )
+
+
+@pytest.fixture
+def simulation(recorded_control):
+    database, confirmation, _, probe, _ = recorded_control
+    save_car_configuration(database, CarConfiguration(
+        "config", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+    ))
+    database.execute(
+        "INSERT INTO races (race_id, configuration_id, target_distance) VALUES (?, ?, ?)",
+        ("run-1", "config", 1480),
+    )
+    database.commit()
+    instance = OfflineControlSimulation(
+        connection=database, consent=confirmation, run_id="run-1",
+        window=WindowIdentity(100, 200, "Game", r"C:\Edge\msedge.exe"),
+        probe=probe, lifecycle=lifecycle(),
+        wall_clock=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc),
+    )
+    return database, confirmation, probe, instance
+
+
+def test_offline_simulation_records_proposals_and_only_simulated_events(simulation):
+    database, _, _, instance = simulation
+    first = instance.step(SAFE, OBSERVATION)
+    clear = replace(
+        OBSERVATION,
+        lanes=(LaneForecast(1, 4, True), LaneForecast(2, 3), LaneForecast(3, 4, True)),
+        hazard=None,
+    )
+    second = instance.step(SAFE, clear)
+    assert first.decision.action == "lane_up"
+    assert second.decision.action == "hold"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+    records = {record.decision_id: record for record in load_driving_decisions(database, "run-1")}
+    assert records[first.decision_id].action["status"] == "proposed"
+    assert records[first.decision_id].outcome["status"] == "simulated"
+    assert records[second.decision_id].outcome["status"] == "simulated"
+
+
+def test_offline_simulation_outcome_is_persistent_after_reopening(simulation):
+    database, _, _, instance = simulation
+    step = instance.step(SAFE, OBSERVATION)
+    path = database.execute("PRAGMA database_list").fetchone()["file"]
+    reopened = open_database(path)
+    try:
+        recorded = load_driving_decisions(reopened, "run-1")
+        assert len(recorded) == 1
+        assert recorded[0].decision_id == step.decision_id
+        assert recorded[0].outcome["status"] == "simulated"
+    finally:
+        reopened.close()
+
+
+def test_offline_simulation_focus_loss_blocks_and_latches_stop(simulation):
+    database, confirmation, probe, instance = simulation
+    instance.step(SAFE, OBSERVATION)
+    probe.foreground = 101
+    blocked = instance.step(SAFE, OBSERVATION)
+    probe.foreground = 100
+    stopped = instance.step(SAFE, OBSERVATION)
+    records = {record.decision_id: record for record in load_driving_decisions(database, "run-1")}
+    assert records[blocked.decision_id].outcome["status"] == "blocked"
+    assert stopped.decision.action == "stop"
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+def test_offline_simulation_hit_stops_and_never_resumes(simulation):
+    database, _, _, instance = simulation
+    instance.step(SAFE, OBSERVATION)
+    stopped = instance.step(replace(SAFE, hits_taken=1), OBSERVATION)
+    assert stopped.decision.action == "stop"
+    assert instance.step(SAFE, OBSERVATION).decision.action == "stop"
+    records = {record.decision_id: record for record in load_driving_decisions(database, "run-1")}
+    assert records[stopped.decision_id].outcome["status"] == "stopped"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+@pytest.mark.parametrize("unsafe", [
+    replace(SAFE, screen=GameScreen.RESULT),
+    replace(SAFE, screen=GameScreen.PAUSED),
+    replace(SAFE, screen=GameScreen.UNKNOWN),
+    replace(SAFE, owner_enabled=False),
+    replace(SAFE, visible=False),
+    replace(SAFE, native_foreground_verified=False),
+    replace(SAFE, run_consent_active=False),
+    replace(SAFE, capture_freshness_verified=False),
+    replace(SAFE, frame_age_ms=None),
+    replace(SAFE, frame_age_ms=100),
+    replace(SAFE, organiser_permission=False),
+    replace(SAFE, hits_taken=None),
+])
+def test_offline_simulation_unsafe_facts_never_generate_keydown(simulation, unsafe):
+    _, _, _, instance = simulation
+    assert instance.step(unsafe, OBSERVATION).decision.action == "stop"
+    assert instance.step(SAFE, OBSERVATION).decision.action == "stop"
+    assert instance.events == ()
+
+
+def test_offline_simulation_detects_recorded_owner_withdrawal(simulation):
+    database, confirmation, _, instance = simulation
+    instance.step(SAFE, OBSERVATION)
+    release_recorded_run_consent(
+        database, confirmation, "owner_withdrew",
+        wall_clock=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc),
+    )
+    blocked = instance.step(SAFE, OBSERVATION)
+    records = {record.decision_id: record for record in load_driving_decisions(database, "run-1")}
+    assert records[blocked.decision_id].outcome["status"] == "blocked"
+    assert instance.step(SAFE, OBSERVATION).decision.action == "stop"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+def test_offline_simulation_interruption_releases_and_revokes_between_steps(simulation):
+    database, confirmation, _, instance = simulation
+    instance.step(SAFE, OBSERVATION)
+    instance.interrupt("capture disconnected")
+    stopped = instance.step(SAFE, OBSERVATION)
+    assert stopped.decision.action == "stop"
+    assert stopped.decision.reason == "capture disconnected"
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert confirmation.confirmation_id is not None
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+def test_offline_simulation_invalid_interruption_still_stops(simulation):
+    _, confirmation, _, instance = simulation
+    instance.step(SAFE, OBSERVATION)
+    with pytest.raises(ValueError, match="interruption reason"):
+        instance.interrupt("")
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert instance.step(SAFE, OBSERVATION).decision.action == "stop"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+def test_offline_simulation_rejects_nonrunning_race_and_releases_keys(simulation):
+    database, confirmation, _, instance = simulation
+    instance.step(SAFE, OBSERVATION)
+    database.execute("UPDATE races SET status = 'interrupted' WHERE race_id = 'run-1'")
+    with pytest.raises(ValueError, match="running race"):
+        instance.step(SAFE, OBSERVATION)
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert len(load_driving_decisions(database, "run-1")) == 1
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+def test_offline_simulation_recording_failure_releases_and_revokes(simulation, monkeypatch):
+    _, confirmation, _, instance = simulation
+    complete = runner.complete_driving_decision
+
+    def fail_recording(*args, **kwargs):
+        raise sqlite3.OperationalError("outcome recording failed")
+
+    monkeypatch.setattr(runner, "complete_driving_decision", fail_recording)
+    with pytest.raises(sqlite3.OperationalError, match="outcome recording failed"):
+        instance.step(SAFE, OBSERVATION)
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+    monkeypatch.setattr(runner, "complete_driving_decision", complete)
+    assert instance.step(SAFE, OBSERVATION).decision.action == "stop"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+def test_offline_simulation_reports_both_outcome_and_consent_recording_failures(simulation, monkeypatch):
+    _, confirmation, _, instance = simulation
+
+    def fail_outcome(*args, **kwargs):
+        raise sqlite3.OperationalError("outcome recording failed")
+
+    def fail_consent(*args, **kwargs):
+        raise sqlite3.OperationalError("consent recording failed")
+
+    monkeypatch.setattr(runner, "complete_driving_decision", fail_outcome)
+    monkeypatch.setattr(owner_consent, "release_control_confirmation", fail_consent)
+    with pytest.raises(ExceptionGroup) as error:
+        instance.step(SAFE, OBSERVATION)
+    assert [str(item) for item in error.value.exceptions] == [
+        "outcome recording failed", "consent recording failed",
+    ]
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
 
 
 def test_offline_lifecycle_uses_guard_then_planner():

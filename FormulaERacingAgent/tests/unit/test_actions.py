@@ -4,7 +4,7 @@ import pytest
 
 from formula_e_agent.control.actions import GuardedInput
 from formula_e_agent.control.run_guard import RunSafetyContext
-from formula_e_agent.perception.game_state import GameScreen
+from formula_e_agent.perception.game_state import GameScreen, detect_screen
 
 
 SAFE = RunSafetyContext(
@@ -54,6 +54,14 @@ def test_safe_actions_map_only_to_approved_keys(action, key):
 def test_denied_state_sends_no_keydown(state):
     keyboard = FakeKeyboard()
     control = GuardedInput(keyboard, read_safety=lambda: state)
+    assert not control.hold("jump").allowed
+    assert keyboard.events == []
+
+
+def test_ambiguous_catalogue_text_does_not_authorize_input():
+    keyboard = FakeKeyboard()
+    screen = detect_screen("Recharge strips increase the distance you can travel")
+    control = GuardedInput(keyboard, read_safety=lambda: replace(SAFE, screen=screen))
     assert not control.hold("jump").allowed
     assert keyboard.events == []
 

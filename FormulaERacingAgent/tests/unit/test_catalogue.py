@@ -334,6 +334,16 @@ def test_result_takes_precedence_over_the_race_start_and_garage_tabs():
     ) is GameScreen.RESULT
 
 
+@pytest.mark.parametrize("text", [
+    "Recharge strips increase the distance you can travel",
+    "CHARGE 50% / 100 KW\nDistance\n100 km",
+    "Race\nCHARGE 50% / 100 KW\nVELOCITY\n200 km/h\n"
+    "RUN TIME\n30 s\nDistance\n100 km\nOF 1,480 KM",
+])
+def test_ambiguous_visible_text_does_not_establish_a_running_race(text):
+    assert detect_screen(text) is GameScreen.UNKNOWN
+
+
 def test_catalogue_reads_route_length_from_the_visible_race_hud():
     class RacePage(FakePage):
         def locator(self, selector):

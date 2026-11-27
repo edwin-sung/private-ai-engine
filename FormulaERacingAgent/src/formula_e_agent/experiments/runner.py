@@ -12,7 +12,10 @@ import sqlite3
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
+from formula_e_agent.control.actions import RecordedGuardedInput
+from formula_e_agent.control.owner_consent import ConsentResult
 from formula_e_agent.control.run_guard import RunSafetyContext, assess_run_safety
+from formula_e_agent.control.window_focus import WindowIdentity, WindowProbe
 from formula_e_agent.persistence.repository import (
     CarConfiguration,
     DrivingDecision,
@@ -20,6 +23,7 @@ from formula_e_agent.persistence.repository import (
     PolicyEvaluationSnapshot,
     PolicyVersion,
     SetupMeasurement,
+    complete_driving_decision,
     insert_policy_evaluation_snapshot,
     insert_car_configuration,
     load_car_configuration,
@@ -224,6 +228,98 @@ def record_offline_step(
     return RecordedOfflineStep(identifier, decision)
 
 
+class _SimulatedKeyboard:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str]] = []
+
+    def down(self, key: str) -> None:
+        self.events.append(("down", key))
+
+    def up(self, key: str) -> None:
+        self.events.append(("up", key))
+
+
+class OfflineControlSimulation:
+    """Run sequential mock control with an in-memory keyboard, never real input."""
+
+    def __init__(
+        self,
+        *,
+        connection: sqlite3.Connection,
+        consent: ConsentResult,
+        run_id: str,
+        window: WindowIdentity,
+        probe: WindowProbe,
+        lifecycle: OfflineDrivingLifecycle,
+        wall_clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
+        self._connection = connection
+        self._run_id = run_id
+        self._lifecycle = lifecycle
+        self._safety = RunSafetyContext()
+        self._keyboard = _SimulatedKeyboard()
+        self._control = RecordedGuardedInput(
+            self._keyboard, connection=connection, consent=consent, run_id=run_id,
+            window=window, probe=probe, read_safety=lambda: self._safety, wall_clock=wall_clock,
+        )
+
+    @property
+    def events(self) -> tuple[tuple[str, str], ...]:
+        return tuple(self._keyboard.events)
+
+    def _stop_after_error(self, error: BaseException) -> None:
+        try:
+            self._control.stop("safety_stop")
+        except BaseException as stop_error:
+            raise BaseExceptionGroup(
+                "Offline simulation and safety stop both failed.", [error, stop_error]
+            ) from None
+
+    def interrupt(self, reason: str) -> None:
+        try:
+            self._lifecycle.interrupt(reason)
+        except BaseException as error:
+            self._stop_after_error(error)
+            raise
+        self._control.stop("safety_stop")
+
+    def step(self, safety: RunSafetyContext, observation: PlannerObservation) -> RecordedOfflineStep:
+        self._safety = safety
+        try:
+            race = self._connection.execute(
+                "SELECT status FROM races WHERE race_id = ?", (self._run_id,)
+            ).fetchone()
+            if race is None:
+                raise LookupError(f"Race not found: {self._run_id}")
+            if race["status"] != "running":
+                raise ValueError("Offline simulation requires a running race record.")
+            recorded = record_offline_step(
+                self._connection, self._run_id, self._lifecycle, safety, observation
+            )
+            action = recorded.decision.action
+            if action == "stop":
+                self._control.stop("safety_stop")
+                outcome = {"status": "stopped", "reason": recorded.decision.reason}
+            else:
+                if action == "hold":
+                    gate = self._control.refresh()
+                    if gate.allowed:
+                        self._control.release_all()
+                else:
+                    gate = self._control.hold(action)
+                if gate.allowed:
+                    outcome = {"status": "simulated", "reason": gate.reason}
+                else:
+                    self._lifecycle.interrupt(gate.reason)
+                    outcome = {"status": "blocked", "reason": gate.reason}
+            complete_driving_decision(self._connection, recorded.decision_id, outcome=outcome)
+            return recorded
+        except BaseException as error:
+            self._lifecycle.interrupt("offline simulation failed")
+            self._stop_after_error(error)
+            raise
+
+
 @dataclass(frozen=True)
 class RankedRace:
     race_id: str
@@ -272,6 +368,8 @@ class PolicySnapshotComparison:
     clean_run_rate_delta: float | None
     best_distance_delta: float | None
     best_time_delta: float | None
+    baseline_selection: Literal["explicit", "all_recorded"] | None = None
+    candidate_selection: Literal["explicit", "all_recorded"] | None = None
 
 
 _RACE_FIELDS = """race_id, configuration_id, policy_version_id, status, end_reason,
@@ -356,18 +454,19 @@ def evaluate_policy_attempts(
     connection: sqlite3.Connection,
     policy_version_id: str,
     configuration_id: str,
-    attempt_ids: Sequence[str],
+    attempt_ids: Sequence[str] | None,
 ) -> PolicyEvaluation:
-    """Evaluate an explicitly selected set, counting every known started attempt."""
+    """Evaluate selected attempts or all recorded attempts for the policy and configuration."""
     for identifier in (policy_version_id, configuration_id):
         if not isinstance(identifier, str) or not identifier.strip():
             raise ValueError("Policy and configuration identifiers are required.")
-    if isinstance(attempt_ids, (str, bytes)) or any(
-        not isinstance(identifier, str) or not identifier.strip() for identifier in attempt_ids
-    ):
-        raise ValueError("Attempt identifiers must be a sequence of nonempty strings.")
-    if len(set(attempt_ids)) != len(attempt_ids):
-        raise ValueError("Attempt identifiers must be unique.")
+    if attempt_ids is not None:
+        if isinstance(attempt_ids, (str, bytes)) or any(
+            not isinstance(identifier, str) or not identifier.strip() for identifier in attempt_ids
+        ):
+            raise ValueError("Attempt identifiers must be a sequence of nonempty strings.")
+        if len(set(attempt_ids)) != len(attempt_ids):
+            raise ValueError("Attempt identifiers must be unique.")
     if connection.execute(
         "SELECT 1 FROM policy_versions WHERE policy_version_id = ?", (policy_version_id,)
     ).fetchone() is None:
@@ -382,9 +481,9 @@ def evaluate_policy_attempts(
         (policy_version_id, configuration_id),
     ).fetchall()
     by_id = {row["race_id"]: row for row in rows}
-    if not set(attempt_ids).issubset(by_id):
+    if attempt_ids is not None and not set(attempt_ids).issubset(by_id):
         raise ValueError("An attempt is missing or belongs to a different policy or configuration.")
-    selected_ids = tuple(sorted(attempt_ids))
+    selected_ids = tuple(sorted(by_id if attempt_ids is None else attempt_ids))
     selected = [dict(by_id[identifier]) for identifier in selected_ids]
     return _evaluate_selected_policy_rows(policy_version_id, configuration_id, selected)
 
@@ -408,6 +507,19 @@ def _evaluate_selected_policy_rows(
     )
 
 
+def policy_snapshot_selection(
+    snapshot: PolicyEvaluationSnapshot,
+) -> Literal["explicit", "all_recorded"] | None:
+    if "selection" not in snapshot.evaluation:
+        return None
+    selection = snapshot.evaluation["selection"]
+    if selection == "explicit":
+        return "explicit"
+    if selection == "all_recorded":
+        return "all_recorded"
+    raise ValueError("Policy snapshot selection metadata is invalid.")
+
+
 def replay_policy_snapshot(snapshot: PolicyEvaluationSnapshot) -> tuple[PolicyEvaluation, float | None]:
     """Recompute a supported snapshot from its stored attempt evidence."""
     if snapshot.method_version != _POLICY_EVALUATION_METHOD:
@@ -426,8 +538,11 @@ def replay_policy_snapshot(snapshot: PolicyEvaluationSnapshot) -> tuple[PolicyEv
     if len(set(ids)) != len(ids) or ids != sorted(ids):
         raise ValueError("Policy snapshot evidence has duplicate or unordered attempts.")
     evaluation = _evaluate_selected_policy_rows(snapshot.policy_version_id, snapshot.configuration_id, rows)
+    policy_snapshot_selection(snapshot)
+    actual_evaluation = dict(snapshot.evaluation)
+    actual_evaluation.pop("selection", None)
     expected = json.dumps(asdict(evaluation), sort_keys=True, allow_nan=False)
-    actual = json.dumps(snapshot.evaluation, sort_keys=True, allow_nan=False)
+    actual = json.dumps(actual_evaluation, sort_keys=True, allow_nan=False)
     if expected != actual:
         raise ValueError("Policy snapshot evaluation does not match its saved evidence.")
     return evaluation, rows[0]["target_distance"] if rows else None
@@ -475,6 +590,8 @@ def compare_policy_snapshots(
         None if first_best is None or second_best is None
         or first_best.distance_completed != second_best.distance_completed
         else second_best.duration_seconds - first_best.duration_seconds,
+        policy_snapshot_selection(baseline),
+        policy_snapshot_selection(candidate),
     )
 
 
@@ -482,7 +599,7 @@ def record_policy_evaluation(
     connection: sqlite3.Connection,
     policy_version_id: str,
     configuration_id: str,
-    attempt_ids: Sequence[str],
+    attempt_ids: Sequence[str] | None,
     *,
     snapshot_id: str,
     created_at: str,
@@ -510,6 +627,7 @@ def record_policy_evaluation(
         by_id = {row["race_id"]: dict(row) for row in rows}
         evaluation_data = asdict(evaluation)
         evaluation_data = json.loads(json.dumps(evaluation_data, allow_nan=False))
+        evaluation_data["selection"] = "all_recorded" if attempt_ids is None else "explicit"
         snapshot = PolicyEvaluationSnapshot(
             snapshot_id=snapshot_id,
             policy_version_id=policy_version_id,

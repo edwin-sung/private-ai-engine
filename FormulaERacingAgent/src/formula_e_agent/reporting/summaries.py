@@ -4,8 +4,11 @@ import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Literal
 
-from formula_e_agent.experiments.runner import PolicyEvaluation, replay_policy_snapshot
+from formula_e_agent.experiments.runner import (
+    PolicyEvaluation, policy_snapshot_selection, replay_policy_snapshot,
+)
 from formula_e_agent.persistence.repository import (
     PolicyVersion,
     load_car_configuration,
@@ -23,6 +26,7 @@ class PolicyProgressSnapshot:
     evaluation: PolicyEvaluation
     average_verified_distance: float | None
     average_finish_seconds: float | None
+    selection: Literal["explicit", "all_recorded"] | None
 
 
 @dataclass(frozen=True)
@@ -76,7 +80,7 @@ def load_policy_progress(
         )
         ordered.append((timestamp.astimezone(timezone.utc), PolicyProgressSnapshot(
             snapshot.snapshot_id, snapshot.created_at, snapshot.method_version, target,
-            evaluation, average_distance, average_finish,
+            evaluation, average_distance, average_finish, policy_snapshot_selection(snapshot),
         )))
     ordered.sort(key=lambda item: (item[0], item[1].snapshot_id))
     return PolicyProgress(policy_version_id, configuration_id, ancestry, tuple(item[1] for item in ordered))

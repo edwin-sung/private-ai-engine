@@ -47,7 +47,8 @@ and viewport scaling must also be verified by the caller.
 
 The partial HUD reader recognizes documented charge/power, velocity, run-time and paired route-distance text formats and visible
 status and pause/result/finish indicators. Missing or conflicting values remain unknown; it does not identify a
-running state. The offline-tested result reader parses observed verification and telemetry text only from the visible
+running state. The catalogue's text-based screen detector also leaves an otherwise unrecognized screen unknown;
+charge and distance text alone do not prove a running race. The offline-tested result reader parses observed verification and telemetry text only from the visible
 result panel; an observed verification message is not proof of association with a recorded race. Image-only fallback,
 route-stop position and live HUD/result comparison remain outstanding. Neither reader is exposed by the CLI.
 The result parser also recognizes the specifically observed "Battery empty in Calais" heading with the 0%
@@ -173,25 +174,29 @@ To inspect a race's recorded road-feature observations and optional effects:
 The report includes race context and saved evidence references. An empty list or missing effect does not establish
 absence or zero, and recorded effects do not establish causation, benefit or a safe driving tactic.
 
-To evaluate a fixed, owner-selected set of stored attempts:
+To evaluate a fixed, owner-selected set of stored attempts, or all recorded attempts for a policy and configuration:
 
 ```powershell
 .\.venv\Scripts\python.exe -m formula_e_agent evaluate-policy POLICY_ID CONFIGURATION_ID RACE_ID_1 RACE_ID_2
 .\.venv\Scripts\python.exe -m formula_e_agent evaluate-policy POLICY_ID CONFIGURATION_ID RACE_ID_1 RACE_ID_2 --save
+.\.venv\Scripts\python.exe -m formula_e_agent evaluate-policy POLICY_ID CONFIGURATION_ID --all-attempts --save
 .\.venv\Scripts\python.exe -m formula_e_agent policy-history POLICY_ID
 .\.venv\Scripts\python.exe -m formula_e_agent policy-progress POLICY_ID CONFIGURATION_ID
 .\.venv\Scripts\python.exe -m formula_e_agent compare-policy-snapshots BASELINE_SNAPSHOT_ID CANDIDATE_SNAPSHOT_ID
 ```
 
-Each selected ID must belong to that policy and configuration. The report includes the fixed IDs and counts all
+Each selected ID must belong to that policy and configuration. `--all-attempts` cannot be combined with selected
+IDs; it includes every matching record at evaluation time, including those with unknown start times. It cannot
+establish that every actual attempt was recorded. The report includes the evaluated IDs and counts all
 known started attempts, including hits, invalid and interrupted runs. If a start time is unknown or invalid, the
 rate is unknown and the command exits with code 2. Selecting only successful attempts would bias the result; this
 command rejects mixed route targets but does not establish that the selection is complete, representative or
 meets the 20-attempt targets. By default evaluation does not save a snapshot; `--save` records the selected race
-facts, evaluation, rule version and UTC time. Even an unknown rate is saved when requested, while still returning
+facts, evaluation, selection mode, rule version and UTC time. Even an unknown rate is saved when requested, while still returning
 exit code 2. `policy-history` lists the policy ancestry and stored snapshots for that policy; they preserve evidence after race records change, but
 do not establish comparable conditions or learning. Snapshot creation fails explicitly if evidence contains
-non-finite numbers.
+non-finite numbers. Older snapshots report an unknown selection mode in comparison and progress reports. The
+recorded selection mode does not independently prove that every actual attempt was captured.
 
 The comparison command re-evaluates the saved attempt evidence and rejects inconsistent snapshots, different
 configuration IDs, different known route targets and unsupported or different evaluation methods. Its deltas
@@ -360,6 +365,11 @@ release, then records the release. Cleanup failures are reported and can be retr
 call time, other safety facts remain caller-supplied, and
 there is no atomic focus/consent-to-input guarantee, continuous monitor or live keyboard adapter. It must not
 be used to authorize driving.
+An offline control simulation connects the proposal lifecycle and that wrapper using only an in-memory
+keyboard. It records outcomes as simulated, blocked or stopped, never as delivered game actions. Caller-supplied
+observations and safety facts, point-in-time focus checks and simulated events do not establish live-control
+safety. It requires a running race record, supports explicit interruption, has no continuous monitor and
+cannot restart or drive the game.
 Unknown frame ages can be recorded as null; they never authorize control. Opening a database with the standard
 older decision schema migrates it transactionally, preserving existing records and schema objects. An unsupported
 custom decision schema fails explicitly and must be inspected before retrying.
