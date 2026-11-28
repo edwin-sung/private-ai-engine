@@ -145,8 +145,8 @@ class FakeCDPSession:
         self.handlers[name](value)
 
 
-def frame_event(value, session_id=1, timestamp=100.0, *, width=10, height=6):
-    image = np.full((height, width, 3), value, dtype=np.uint8)
+def frame_event(value, session_id=1, timestamp=100.0):
+    image = np.full((6, 10, 3), value, dtype=np.uint8)
     encoded, buffer = cv2.imencode(".png", image)
     assert encoded
     return {
@@ -215,41 +215,6 @@ def test_screencast_reports_acknowledgement_failure(screencast):
 
     with pytest.raises(FrameUnavailableError, match="acknowledg"):
         source.take_latest()
-
-
-@pytest.mark.parametrize(("width", "height"), [(20, 6), (10, 12), (6, 10)])
-def test_screencast_rejects_changed_frame_dimensions_and_acknowledges_frame(
-    screencast, width, height
-):
-    source, session = screencast
-    session.emit("Page.screencastFrame", frame_event(10))
-    session.emit("Page.screencastFrame", frame_event(20, session_id=2, width=width, height=height))
-
-    with pytest.raises(FrameUnavailableError, match="dimensions"):
-        source.take_latest()
-    assert ("Page.screencastFrameAck", {"sessionId": 2}) in session.calls
-    session.emit("Page.screencastFrame", frame_event(30, session_id=3))
-    with pytest.raises(FrameUnavailableError, match="dimensions"):
-        source.take_latest()
-    assert ("Page.screencastFrameAck", {"sessionId": 3}) in session.calls
-
-
-def test_screencast_rejects_changed_dimensions_after_restart():
-    session = FakeCDPSession()
-    source = ScreencastSource(
-        session,
-        viewport=ViewportSize(width=20, height=12),
-        track=TrackRect(x=2, y=2, width=8, height=6),
-    )
-    source.start()
-    session.emit("Page.screencastFrame", frame_event(10))
-    source.stop()
-    source.start()
-    session.emit("Page.screencastFrame", frame_event(20, width=20, height=12))
-
-    with pytest.raises(FrameUnavailableError, match="dimensions"):
-        source.take_latest()
-    source.stop()
 
 
 def test_screencast_does_not_claim_future_or_missing_swap_time_is_fresh(screencast):

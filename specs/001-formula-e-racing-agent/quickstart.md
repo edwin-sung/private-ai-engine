@@ -43,8 +43,7 @@ checked with mocks and an isolated synthetic Edge page, not with the live catalo
 The CDP screencast source is currently observation-only and is not exposed by the CLI. Its receipt time and
 optional frame-swap timestamp do not establish capture age; synthetic Edge frames sometimes reported swap
 timestamps ahead of the local wall clock. Do not use these observations to authorize driving. Track geometry
-and viewport scaling must also be verified by the caller. A decoded frame dimension change fails the source
-closed even across restart; unchanged dimensions alone do not verify geometry.
+and viewport scaling must also be verified by the caller.
 
 The partial HUD reader recognizes documented charge/power, velocity, run-time and paired route-distance text formats and visible
 status and pause/result/finish indicators. Missing or conflicting values remain unknown; it does not identify a
@@ -215,8 +214,7 @@ or unsupported snapshots rather than silently dropping them. The samples can ove
 and conditions; a chronological listing does not establish a trend or learning. Policy metadata is current.
 
 The motion-association helper currently operates only on caller-supplied detections and capture timestamps. It
-distinguishes matched, unmatched and ambiguous associations, leaves ambiguous motion unknown and rejects stale
-or geometrically inconsistent frames. These labels are not calibrated recognition confidence. A horizontal
+reports ambiguous matches as unknown and rejects stale or geometrically inconsistent frames. A horizontal
 front-alignment estimate is not a collision prediction, and timestamps supplied by the observation-only
 screencast have not been verified for control. Experimental heuristics find possible cones, tyre stacks, striped barriers and
 visible surge-strip segments when supplied calibrated lane boundaries, but cannot establish that an empty lane is safe.

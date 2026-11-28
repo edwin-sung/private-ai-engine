@@ -138,7 +138,6 @@ class ScreencastSource:
         self._track = track
         self._latest: ScreencastObservation | None = None
         self._failure: FrameUnavailableError | None = None
-        self._frame_dimensions: tuple[int, int] | None = None
         self._started = False
 
     def start(self) -> None:
@@ -227,10 +226,6 @@ class ScreencastSource:
             raise FrameUnavailableError("The screencast frame could not be decoded.") from error
         if image is None:
             raise FrameUnavailableError("The screencast frame could not be decoded.")
-        dimensions = image.shape[:2]
-        if self._frame_dimensions is not None and dimensions != self._frame_dimensions:
-            raise FrameUnavailableError("The screencast frame dimensions changed.")
-        self._frame_dimensions = dimensions
         self._latest = ScreencastObservation(
             image=crop_track(image, viewport=self._viewport, track=self._track),
             received_at_ns=received_at_ns,

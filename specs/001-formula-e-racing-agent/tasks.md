@@ -124,6 +124,9 @@ trade-offs, exclusions and recorded evaluation coverage. They require the origin
 configuration to have matching known fitted development levels, reject preview/unknown development observations,
 and report incomplete or conflicting data. This only ranks the supplied subset on three tests; it does not
 produce a verified race recommendation or measure tow, strip, impact or lane-change effects.
+Contradictory records sharing a measurement ID are rejected, including conflicting configuration, value, role or
+preview status; identical repeated records are accepted. This guards directly supplied sequences, while
+database-backed comparisons already use uniquely keyed records.
 
 **T014 and partial T018**: An injected, mocked setup-evaluation workflow checks the original and selected candidates,
 requires explicit approval before temporary saved changes, and verifies restoration even after failures or
@@ -177,12 +180,10 @@ stale-frame rejection, unknown readings and measured perception rate.
 acknowledgements are tested offline and on an isolated synthetic Edge page. CDP swap timestamps were sometimes
 ahead of the local wall clock, so observations expose receipt time and the optional swap timestamp without
 claiming a capture age. Capture-clock validation, integration, and a trustworthy under-100-ms control gate
-remain open; the stream must not be used to authorize driving. A decoded frame dimension change fails the
-source closed, including across restart, but equal dimensions do not establish unchanged viewport or track geometry.
+remain open; the stream must not be used to authorize driving.
 
 **Partial T022/T026**: Offline tests and a synthetic Edge page cover observed charge/power, velocity and run-time
-text formats, visible status indicators, and pause/result/finish overlays. A blank visible indicator leaves the
-indicator set unknown; hidden blank indicators do not. The observed paired distance/route-total
+text formats, visible status indicators, and pause/result/finish overlays. The observed paired distance/route-total
 text format is also parsed offline; conflicting pairs remain unknown. The result reader parses the observed
 verification and telemetry formats from the visible result panel; duplicates, malformed values and conflicting
 verification remain unknown. It does not bind results to a race. Conflicting or unavailable readings remain
@@ -190,15 +191,13 @@ unknown. The specific observed "Battery empty in Calais" heading and 0% explanat
 evidence even with a hit or pending verification. This was checked against
 the permitted recorded result text. The visible "Wrecked at sea, Calais to Dover" floating-cargo collision
 is also recognized as a hit-ending, without inventing its telemetry hit count; other endings remain unknown. These observations do not
-classify or update a race. The observed "Wrecked in Calais" traffic-cone collision is likewise recognized as a
-hit-ending without inventing a hit count; conflicting recognized endings remain unknown. An unrecognized screen is never
+classify or update a race. An unrecognized screen is never
 classified as running. Live HUD/result comparison, route position,
 image-only fallback and the remaining screen tests are not implemented or verified.
 
 **Partial T023/T028**: Offline tests cover associating caller-supplied detections by kind, lane and bounded
 displacement, reporting ambiguous matches as unknown, and estimating horizontal motion and time to the player's
-front-x alignment for approaching objects. Results distinguish matched, unmatched and ambiguous associations;
-these labels do not measure detection accuracy or calibrated confidence. The calculation rejects changed frame geometry and timestamps at least
+front-x alignment for approaching objects. The calculation rejects changed frame geometry and timestamps at least
 100 ms old. It does not verify capture timestamps, estimate collision likelihood or establish observation
 confidence, and is not connected to driving.
 
@@ -221,10 +220,6 @@ missed four and produced no extra or ambiguous candidates. At saturation 70, all
 regularly spaced frames from that recording, all 25 approximately marked cones matched, also with no extra or
 ambiguous candidates. These use a same-lane horizontal overlap threshold of 0.3. Both samples informed tuning;
 they are not independent validation and do not establish accuracy or a safe lane.
-With the current detector and same overlap threshold, 12 separately selected frames from the earlier run
-produced 26 matches, two misses (one partly obscured by the car), and no extra or ambiguous candidates for 28
-approximately marked cones; one frame had no marked cones. Other frames from that run informed earlier tuning,
-so this is not an independent run-level validation or whole-moment SC-003 measurement.
 The offline `inspect-player` command searches a caller-supplied same-scale template and reports bounded,
 suppressed appearance candidates without claiming player identity or lane. Given caller-supplied lane edges,
 it additionally maps a single non-truncated reported match wholly contained in a lane to a candidate lane;

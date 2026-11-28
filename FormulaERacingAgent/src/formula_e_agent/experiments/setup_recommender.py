@@ -83,6 +83,12 @@ def compare_setups(
     evaluation_id = evaluation.evaluation_id
     if any(item.evaluation_id != evaluation_id for item in measurements):
         raise ValueError("Measurements must belong to one setup evaluation.")
+    records: dict[str, SetupMeasurement] = {}
+    for measurement in measurements:
+        previous = records.get(measurement.measurement_id)
+        if previous is not None and previous != measurement:
+            raise ValueError("Conflicting records for a setup measurement.")
+        records[measurement.measurement_id] = measurement
     if original_configuration.configuration_id != evaluation.original_configuration_id:
         raise ValueError("Original configuration does not match the setup evaluation.")
     configs: dict[str, CarConfiguration] = {}

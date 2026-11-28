@@ -5,7 +5,6 @@ import pytest
 from formula_e_agent.capture.frame_source import FrameUnavailableError
 from formula_e_agent.perception.game_state import (
     DetectionFrame,
-    MotionEstimate,
     TrackDetection,
     associate_detections,
 )
@@ -213,11 +212,6 @@ def associate(previous, current, *, now_ns=1_060_000_000, front=100, limit=30):
     )
 
 
-def test_existing_motion_estimate_construction_does_not_infer_association():
-    estimate = MotionEstimate(detection("cone", 1, 200, 220), None, None, None)
-    assert estimate.association_status == "unknown"
-
-
 def test_associates_only_matching_kind_and_lane_and_estimates_alignment():
     previous = frame(1_000_000_000, [
         detection("cone", 1, 200, 220),
@@ -232,12 +226,10 @@ def test_associates_only_matching_kind_and_lane_and_estimates_alignment():
     car, cone, new = associate(previous, current)
 
     assert car.horizontal_speed_px_s == pytest.approx(-100)
-    assert car.association_status == "matched"
     assert car.seconds_until_front_alignment == pytest.approx(0.95)
     assert cone.horizontal_speed_px_s == pytest.approx(-200)
     assert cone.seconds_until_front_alignment == pytest.approx(0.45)
     assert new.previous is None
-    assert new.association_status == "unmatched"
     assert new.horizontal_speed_px_s is None
     assert new.seconds_until_front_alignment is None
 
@@ -252,7 +244,6 @@ def test_ambiguous_nearby_objects_are_not_associated():
     (result,) = associate(previous, current)
 
     assert result.previous is None
-    assert result.association_status == "ambiguous"
     assert result.horizontal_speed_px_s is None
     assert result.seconds_until_front_alignment is None
 
@@ -264,9 +255,7 @@ def test_one_previous_object_cannot_match_multiple_current_objects():
         detection("car", 1, 195, 215),
     ])
 
-    results = associate(previous, current)
-    assert all(item.previous is None for item in results)
-    assert all(item.association_status == "ambiguous" for item in results)
+    assert all(item.previous is None for item in associate(previous, current))
 
 
 def test_different_kind_or_excessive_displacement_is_not_associated():
@@ -276,9 +265,7 @@ def test_different_kind_or_excessive_displacement_is_not_associated():
         detection("cone", 1, 160, 180),
     ])
 
-    results = associate(previous, current)
-    assert all(item.previous is None for item in results)
-    assert all(item.association_status == "unmatched" for item in results)
+    assert all(item.previous is None for item in associate(previous, current))
 
 
 @pytest.mark.parametrize(

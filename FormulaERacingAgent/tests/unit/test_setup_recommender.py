@@ -129,6 +129,26 @@ def test_identical_repeated_values_do_not_create_false_conflicts():
     assert len(compare((*observed, duplicate)).frontier) == 1
 
 
+@pytest.mark.parametrize("change", [
+    {"configuration_id": "other"},
+    {"value": 4.5},
+    {"setup_role": "fitted"},
+    {"development_preview": True},
+])
+def test_reused_measurement_id_with_different_evidence_is_rejected(change):
+    observed = measurements("same", 4.4, 353.6, 997)
+    conflicting = replace(observed[0], **change)
+
+    with pytest.raises(ValueError, match="(?i)conflicting.*measurement"):
+        compare((*observed, conflicting))
+
+
+def test_identical_repeated_measurement_record_is_allowed():
+    observed = measurements("same", 4.4, 353.6, 997)
+
+    assert len(compare((*observed, observed[0])).frontier) == 1
+
+
 def test_comparison_rejects_empty_or_cross_evaluation_inputs():
     with pytest.raises(ValueError, match="measurement"):
         compare(())

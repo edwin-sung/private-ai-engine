@@ -33,9 +33,7 @@ The capture foundation includes a newest-frame buffer that rejects frames aged 1
 verified monotonic capture time, plus a scaled track crop. A separate CDP screencast source provides
 observation-only frames and has been tested on an isolated synthetic Edge page. It exposes receipt time and the
 optional CDP swap timestamp, not a verified capture age. It is not integrated into the CLI or an autoplay loop
-and cannot authorize driving until capture freshness is independently verified. It fails closed if decoded frame
-dimensions change during the source's lifetime, but unchanged dimensions do not establish unchanged viewport
-or track geometry; callers must verify those separately.
+and cannot authorize driving until capture freshness is independently verified.
 
 The offline run guard requires caller-supplied foreground, run-consent and capture-freshness assertions. It
 does not independently verify them, revoke consent or release keys; it is not connected to game control.
@@ -144,16 +142,14 @@ distance and average full-route finish time; missing results remain unknown. Sam
 route targets or have incomparable conditions, so the timeline does not establish a performance trend.
 
 An offline-tested HUD reader recognizes the documented charge/power, velocity, run-time and paired route-distance
-formats, visible status indicators and pause/result/finish overlays. If any visible indicator has blank text, the
-indicator set is unknown rather than incomplete. It does not infer a running state from HUD values. Live
+formats, visible status indicators and pause/result/finish overlays. It does not infer a running state from HUD values. Live
 comparison, route-stop position and image-only fallback are not yet implemented or verified. A separate offline-tested
 reader parses the observed result panel's verification message and telemetry only while the panel is visible; missing
 or ambiguous values stay unknown. A verification message is not proof that the result belongs to a recorded race.
 It also recognizes the specifically observed "Battery empty in Calais" result and 0% explanation as
 charge-empty evidence, and the observed "Wrecked at sea, Calais to Dover" floating-cargo collision as a
 hit-ending. These are separate from verification and the telemetry hit count. Other endings remain unknown,
-and the observation does not classify or update a saved race. The observed "Wrecked in Calais" result for
-a traffic-cone collision is also recognized as a hit-ending.
+and the observation does not classify or update a saved race.
 Neither reader is connected to the CLI or driving loop.
 
 An isolated avoid-first planner has synthetic tests for lane, collision and jump forecasts. It cannot infer safe
@@ -161,8 +157,7 @@ lanes from missing detections and is not connected to the game or keyboard; its 
 maneuver durations have not been verified.
 
 An offline-tested motion helper can associate unambiguous, caller-supplied detections across two fresh,
-same-sized frames and estimate horizontal speed and time to align with the player's front x-coordinate. It labels
-associations as matched, unmatched or ambiguous; these labels are not calibrated recognition confidence. It does
+same-sized frames and estimate horizontal speed and time to align with the player's front x-coordinate. It does
 not establish capture freshness, predict collisions or authorize control. An experimental image heuristic
 identifies possible cones, tyre stacks, striped barriers and visible surge-strip segments using manually calibrated lane boundaries. It is not
 complete: missing candidates do not mean the road is clear, and no driving decisions use it. An earlier cone
@@ -172,10 +167,6 @@ at saturation 80, it matched 18 and missed four. At saturation 70, it matched al
 marked cones in nine additional regularly spaced frames from that recording, with no extra or ambiguous
 candidates in either sample at a same-lane horizontal overlap threshold of 0.3. These small, same-recording
 samples were used to select the threshold; they are not independent validation.
-On 12 separately selected frames from the earlier run, the current detector matched 26 of 28 approximately
-marked cones, missed two including one partly obscured by the car, and produced no extra or ambiguous
-candidates at the same overlap threshold. One frame had no marked cones. Other frames from that run informed
-earlier detector tuning, so this is not an independent run-level validation.
 In nine selected clips from the earlier run, it
 matched four unobscured strips, missed one obscured strip, and produced no candidates in four no-strip/hint
 frames. In eight selected clips from that run, seven hand-marked striped barriers matched with no extra
