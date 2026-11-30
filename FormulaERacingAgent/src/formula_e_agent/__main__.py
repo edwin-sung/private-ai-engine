@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 from playwright.sync_api import sync_playwright
 
+from formula_e_agent import live_session
 from formula_e_agent.browser.session import GameAccessError, attach_to_game
 from formula_e_agent.experiments.runner import (
     SetupCombination,
@@ -27,6 +28,7 @@ from formula_e_agent.experiments.runner import (
     rank_recorded_races,
     record_experiment_proposal,
     record_policy_evaluation,
+    replay_policy_snapshot,
     select_single_variable_experiments,
     setup_combination_coverage,
 )
@@ -64,7 +66,9 @@ from formula_e_agent.persistence.repository import (
     load_setup_measurements,
     save_game_catalogue,
 )
-from formula_e_agent.reporting.summaries import load_policy_progress
+from formula_e_agent.reporting.summaries import (
+    clean_run_sample_targets, compare_sample_improvement, load_policy_progress,
+)
 from formula_e_agent.strategy.layout_model import compare_recorded_layouts
 
 
@@ -669,14 +673,11 @@ def _evaluate_policy(
                     connection, policy, configuration, attempts,
                     snapshot_id=str(uuid4()), created_at=datetime.now(timezone.utc).isoformat(),
                 )
-                evaluation = {
-                    key: value for key, value in snapshot.evaluation.items() if key != "selection"
-                }
+                evaluated, _ = replay_policy_snapshot(snapshot)
             else:
                 snapshot = None
-                evaluation = asdict(evaluate_policy_attempts(
-                    connection, policy, configuration, attempts
-                ))
+                evaluated = evaluate_policy_attempts(connection, policy, configuration, attempts)
+            evaluation = asdict(evaluated)
     except (LookupError, ValueError, sqlite3.Error) as error:
         print(f"formula-e-agent: cannot evaluate policy: {error}", file=sys.stderr)
         return 2
@@ -684,9 +685,11 @@ def _evaluate_policy(
         "status": "available" if evaluation["clean_run_rate"] is not None else "unknown_rate",
         "selection": "all_recorded" if attempts is None else "explicit",
         "evaluation": evaluation,
+        "sample_targets": asdict(clean_run_sample_targets(evaluated)),
         "warning": (
             "Evaluation covers the recorded attempts selected at this point in time; missing records, "
-            "comparable conditions and representative sampling are not established."
+            "comparable conditions and representative sampling are not established. Sample target checks "
+            "do not verify SC-004 or SC-005."
         ),
     }
     if snapshot is not None:
@@ -713,6 +716,29 @@ def _compare_policy_snapshots(baseline: str, candidate: str) -> int:
         }, indent=2, allow_nan=False)
     except (LookupError, ValueError, sqlite3.Error) as error:
         print(f"formula-e-agent: cannot compare policy snapshots: {error}", file=sys.stderr)
+        return 2
+    print(output)
+    return 0
+
+
+def _compare_sample_improvement(baseline: str, candidate: str) -> int:
+    path = default_database_path()
+    if not path.is_file():
+        print(f"formula-e-agent: race database not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        with closing(open_database(path)) as connection:
+            comparison = compare_sample_improvement(connection, baseline, candidate)
+        output = json.dumps({
+            "comparison": asdict(comparison),
+            "warning": (
+                "This is arithmetic on selected recorded samples, not proof of SC-006. Samples may overlap, "
+                "be incomplete or unrepresentative, and recorded configurations do not prove fitted setups "
+                "or comparable conditions."
+            ),
+        }, indent=2, allow_nan=False)
+    except (LookupError, ValueError, sqlite3.Error) as error:
+        print(f"formula-e-agent: cannot compare sample improvement: {error}", file=sys.stderr)
         return 2
     print(output)
     return 0
@@ -910,6 +936,54 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     policy_comparison_parser.add_argument("baseline", help="baseline snapshot identifier")
     policy_comparison_parser.add_argument("candidate", help="candidate snapshot identifier")
+    improvement_parser = commands.add_parser(
+        "compare-sample-improvement", help="compare two saved samples against the 10%% arithmetic threshold"
+    )
+    improvement_parser.add_argument("baseline", help="baseline snapshot identifier")
+    improvement_parser.add_argument("candidate", help="candidate snapshot identifier")
+    window_parser = commands.add_parser(
+        "check-window",
+        help="pin the foreground game window and check it stays the same; sends no input",
+    )
+    window_parser.add_argument(
+        "--title-contains", required=True, help="text the game window's title must contain"
+    )
+    window_parser.add_argument("--samples", type=int, default=20)
+    window_parser.add_argument("--interval-ms", type=int, default=100)
+    window_parser.add_argument(
+        "--start-delay-seconds", type=float, default=5,
+        help="time to bring the game window to the foreground before it is pinned",
+    )
+    latency_parser = commands.add_parser(
+        "check-capture-latency",
+        help="time the screencast with a temporary page marker; needs --allow-page-overlay",
+    )
+    latency_parser.add_argument(
+        "--allow-page-overlay", action="store_true",
+        help="approve covering the game page with a pointer-transparent marker for a few seconds",
+    )
+    latency_parser.add_argument("--rounds", type=int, default=40)
+    latency_parser.add_argument("--timeout-ms", type=int, default=250)
+    running_parser = commands.add_parser(
+        "check-running-state",
+        help="watch the visible HUD while you run or stop the game yourself; sends no input",
+    )
+    running_parser.add_argument("--duration-seconds", type=float, default=15)
+    running_parser.add_argument("--interval-ms", type=int, default=50)
+    running_parser.add_argument("--stall-ms", type=int, default=500)
+    running_parser.add_argument(
+        "--expect", choices=("running", "not_running"),
+        help="what the game is doing while samples are taken",
+    )
+    running_parser.add_argument(
+        "--output", type=Path, help="record the samples to a new file for offline replay"
+    )
+    replay_parser = commands.add_parser(
+        "replay-running-state", help="re-judge a recorded running-state timeline offline"
+    )
+    replay_parser.add_argument("recording", type=Path, help="file written by check-running-state")
+    replay_parser.add_argument("--stall-ms", type=int, default=500)
+    replay_parser.add_argument("--expect", choices=("running", "not_running"))
     arguments = parser.parse_args(argv)
 
     try:
@@ -967,6 +1041,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _policy_progress(arguments.policy, arguments.configuration)
         if arguments.command == "compare-policy-snapshots":
             return _compare_policy_snapshots(arguments.baseline, arguments.candidate)
+        if arguments.command == "compare-sample-improvement":
+            return _compare_sample_improvement(arguments.baseline, arguments.candidate)
+        if arguments.command == "check-window":
+            return live_session.check_window(
+                arguments.title_contains, arguments.samples, arguments.interval_ms,
+                arguments.start_delay_seconds,
+            )
+        if arguments.command == "check-capture-latency":
+            return live_session.check_capture_latency(
+                arguments.allow_page_overlay, arguments.rounds, arguments.timeout_ms
+            )
+        if arguments.command == "check-running-state":
+            return live_session.check_running_state(
+                arguments.duration_seconds, arguments.interval_ms, arguments.stall_ms,
+                arguments.expect, arguments.output,
+            )
+        if arguments.command == "replay-running-state":
+            return live_session.replay_running_state(
+                arguments.recording, arguments.stall_ms, arguments.expect
+            )
     except GameAccessError as error:
         print(f"formula-e-agent: {error}", file=sys.stderr)
         return 2

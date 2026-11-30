@@ -126,6 +126,8 @@ The offline `evaluate-policy` command evaluates explicitly supplied attempt IDs,
 recorded attempt of one policy and configuration. Every known started attempt contributes to the denominator,
 even after a hit or interruption; unknown start times leave the rate unknown. It does not establish that the
 database contains every actual attempt, that the data is representative, or that the policy has learned.
+Its sample-target fields check at least 20 known-start attempts and the 50% baseline and 90% final clean-run
+thresholds; they remain unknown when the rate is unknown. These arithmetic checks do not verify SC-004 or SC-005.
 With `--save`, it stores the evaluation, selection mode, selected race facts and rule version as a point-in-time snapshot;
 `policy-history` lists snapshots and the policy's ancestry. Later edits to race records do not change saved evidence. This does not capture
 all race conditions or establish that snapshots are comparable. Policy metadata, training-run counts and parent
@@ -136,25 +138,56 @@ evidence and rejecting different configuration IDs, route targets or evaluation 
 best-distance differences, and a best-time difference only when both best distances are equal. Unknown values
 remain unknown. Samples may overlap or be biased; matching IDs and targets do not establish comparable conditions.
 Policy metadata in the report is current, not a snapshot of training-run counts at evaluation time.
+The offline `compare-sample-improvement` command compares clean verified results from two saved samples,
+including different configurations. It reports the sample's distance improvement, or fastest full-route time
+improvement when both samples finish, against the 10% arithmetic threshold. Missing results and a zero
+baseline distance remain unknown. This does not establish comparable conditions or verify SC-006.
 The offline `policy-progress` command replays the saved evaluations for one configuration across a policy's
 ancestry in evaluation-time order. Each sample includes its target, clean-run rate, ranking, average verified
 distance and average full-route finish time; missing results remain unknown. Samples may overlap, use different
 route targets or have incomparable conditions, so the timeline does not establish a performance trend.
 
 An offline-tested HUD reader recognizes the documented charge/power, velocity, run-time and paired route-distance
-formats, visible status indicators and pause/result/finish overlays. It does not infer a running state from HUD values. Live
+formats, visible status indicators and pause/result/finish overlays. The HUD parser itself does not infer a running state;
+a separate offline tracker reports one only while the HUD run time keeps advancing (see below). Live
 comparison, route-stop position and image-only fallback are not yet implemented or verified. A separate offline-tested
 reader parses the observed result panel's verification message and telemetry only while the panel is visible; missing
 or ambiguous values stay unknown. A verification message is not proof that the result belongs to a recorded race.
 It also recognizes the specifically observed "Battery empty in Calais" result and 0% explanation as
 charge-empty evidence, and the observed "Wrecked at sea, Calais to Dover" floating-cargo collision as a
 hit-ending. These are separate from verification and the telemetry hit count. Other endings remain unknown,
-and the observation does not classify or update a saved race.
+and the observation does not classify or update a saved race. It also recognizes the observed "Wrecked in
+Calais" traffic-cone collision result as a hit-ending; conflicting result descriptions remain unknown.
 Neither reader is connected to the CLI or driving loop.
 
 An isolated avoid-first planner has synthetic tests for lane, collision and jump forecasts. It cannot infer safe
 lanes from missing detections and is not connected to the game or keyboard; its required safety evidence and
 maneuver durations have not been verified.
+
+A set of offline-tested building blocks prepares the live-control chain without connecting any of it to the game
+or to real input:
+
+- `capture/freshness.py` bounds a frame's age as time since receipt plus a calibrated worst-case capture latency,
+  and reports the age as unverified without a current, matching calibration of at least 30 samples at or below 50
+  ms. These limits are engineering bounds, not specification values, and no live calibration has been run.
+- `perception/running_state.py` reports a running game only while the HUD run time advances; the first
+  observation is never running, so a loop must warm it up before stepping the lifecycle. Its 500 ms stall window has
+  not been tested on the game.
+- `control/safety_context.py` combines those facts into the guard's context and fails closed on anything missing.
+  There is no perception source for hits taken during a run, so that count stays caller-supplied.
+- `control/keyboard.py` is a SendInput adapter for Up, Down and Space. It injects into whatever window is in the
+  foreground and performs no checks itself, so use it only behind the guarded wrappers.
+- `control/watchdog.py` releases held keys when the driving loop misses a 250 ms deadline; the offline simulation
+  can use it and then raises a stalled-loop error. The deadline is untuned.
+- `experiments/finalisation.py` records a verified result as an ended race, or marks the race invalid or
+  interrupted when evidence is missing or conflicting. It is not connected to the CLI.
+
+Live driving stays disabled until a live latency calibration, live running-state validation, run-hit perception,
+window-probe validation, an organiser reference and per-run owner consent are all in place. The supervised checks
+that produce that evidence are `check-window`, `check-capture-latency --allow-page-overlay`, `check-running-state`
+and `replay-running-state`; they only observe, and the quickstart lists the order to run them in.
+All age and deadline arithmetic uses `clock.now_ns` (`time.perf_counter_ns`), because on Windows Python 3.12
+`time.monotonic_ns` only ticks every 15.6 ms, which hid sub-tick latencies.
 
 An offline-tested motion helper can associate unambiguous, caller-supplied detections across two fresh,
 same-sized frames and estimate horizontal speed and time to align with the player's front x-coordinate. It does
@@ -167,6 +200,13 @@ at saturation 80, it matched 18 and missed four. At saturation 70, it matched al
 marked cones in nine additional regularly spaced frames from that recording, with no extra or ambiguous
 candidates in either sample at a same-lane horizontal overlap threshold of 0.3. These small, same-recording
 samples were used to select the threshold; they are not independent validation.
+On 12 further previously saved track crops, the current threshold matched 26 of
+28 approximately marked cones, missing one visible cone and one partly obscured by the player; there were no
+extra or ambiguous candidates at the same overlap threshold. Their provenance and independence are unverified;
+this small check does not establish
+representative accuracy or that missing candidates imply a clear lane.
+An experimental width check recovered the visible miss but introduced three extra candidates in those crops;
+it was not adopted.
 In nine selected clips from the earlier run, it
 matched four unobscured strips, missed one obscured strip, and produced no candidates in four no-strip/hint
 frames. In eight selected clips from that run, seven hand-marked striped barriers matched with no extra

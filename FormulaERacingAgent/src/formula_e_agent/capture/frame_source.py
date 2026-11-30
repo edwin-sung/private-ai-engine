@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import binascii
 import math
-import time
 from dataclasses import dataclass
 from numbers import Real
 from threading import Lock
@@ -13,6 +12,8 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 from playwright.sync_api import CDPSession, Error as PlaywrightError
+
+from formula_e_agent.clock import now_ns
 
 
 class FrameUnavailableError(RuntimeError):
@@ -212,7 +213,7 @@ class ScreencastSource:
             swap_timestamp = float(timestamp)
         else:
             raise FrameUnavailableError("The screencast frame timestamp is invalid.")
-        received_at_ns = time.monotonic_ns()
+        received_at_ns = now_ns()
 
         data = event.get("data")
         if not isinstance(data, str):

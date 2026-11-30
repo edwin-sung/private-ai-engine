@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import math
 import sqlite3
-import time
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Literal, Protocol
 
+from formula_e_agent.clock import now_ns
 from formula_e_agent.control.owner_consent import ConsentResult, release_recorded_run_consent
 from formula_e_agent.control.run_guard import RunSafetyContext, SafetyDecision, assess_run_safety
 from formula_e_agent.control.window_focus import (
@@ -28,13 +28,18 @@ class KeyboardBoundary(Protocol):
 
 
 class GuardedInput:
-    """Mockable input boundary; it is not connected to a live keyboard."""
+    """Mockable input boundary; it is not connected to a live keyboard.
+
+    stop() may be called from a watchdog thread: the key lock covers only held-key state and
+    keyboard calls, never the safety read, so a stalled read cannot delay a release.
+    """
 
     def __init__(
         self, keyboard: KeyboardBoundary, *, read_safety: Callable[[], RunSafetyContext]
     ) -> None:
         self._keyboard = keyboard
         self._read_safety = read_safety
+        self._key_lock = threading.RLock()
         self._held: set[str] = set()
         self._release_uncertain = False
         self._stopped: SafetyDecision | None = None
@@ -75,13 +80,16 @@ class GuardedInput:
             decision = self.refresh()
             if not decision.allowed:
                 return decision
-        self._held.add(key)
-        try:
-            self._keyboard.down(key)
-        except BaseException as error:
-            self._stopped = SafetyDecision(False, "keyboard input failed")
-            self._release_after_failure(error)
-            raise
+        with self._key_lock:
+            if self._stopped is not None:
+                return self._stopped
+            self._held.add(key)
+            try:
+                self._keyboard.down(key)
+            except BaseException as error:
+                self._stopped = SafetyDecision(False, "keyboard input failed")
+                self._release_after_failure(error)
+                raise
         return decision
 
     def _release_after_failure(self, error: BaseException) -> None:
@@ -93,21 +101,23 @@ class GuardedInput:
             ) from None
 
     def stop(self) -> None:
-        if self._stopped is None:
-            self._stopped = SafetyDecision(False, "control stopped")
-        self.release_all()
+        with self._key_lock:
+            if self._stopped is None:
+                self._stopped = SafetyDecision(False, "control stopped")
+            self.release_all()
 
     def release_all(self) -> None:
-        released = False
-        try:
-            for key in sorted(self._held):
-                self._keyboard.up(key)
-                self._held.remove(key)
-            released = True
-        finally:
-            self._release_uncertain = not released
-            if not released and self._stopped is None:
-                self._stopped = SafetyDecision(False, "key release failed")
+        with self._key_lock:
+            released = False
+            try:
+                for key in sorted(self._held):
+                    self._keyboard.up(key)
+                    self._held.remove(key)
+                released = True
+            finally:
+                self._release_uncertain = not released
+                if not released and self._stopped is None:
+                    self._stopped = SafetyDecision(False, "key release failed")
 
 
 class RecordedGuardedInput:
@@ -170,7 +180,7 @@ class RecordedGuardedInput:
 
     def _read_verified_safety(self) -> RunSafetyContext:
         try:
-            started_ns = time.monotonic_ns()
+            started_ns = now_ns()
             supplied = self._read_safety()
             confirmation = self._load_confirmation()
             if confirmation.release_reason is not None:
@@ -179,7 +189,7 @@ class RecordedGuardedInput:
             confirmation = self._load_confirmation()
             if confirmation.release_reason is not None:
                 self._grant.release_if_active(confirmation.release_reason)
-            checked_ns = time.monotonic_ns()
+            checked_ns = now_ns()
             if (
                 type(started_ns) is not int or started_ns < 0
                 or type(checked_ns) is not int or checked_ns < started_ns
@@ -189,8 +199,7 @@ class RecordedGuardedInput:
             if (
                 not isinstance(frame_age, bool)
                 and isinstance(frame_age, (int, float))
-                and math.isfinite(frame_age)
-                and frame_age >= 0
+                and 0 <= frame_age < 100
             ):
                 frame_age += (checked_ns - started_ns) / 1_000_000
             context = replace(
@@ -289,6 +298,13 @@ class RecordedGuardedInput:
         if not decision.allowed:
             self._record_stop("safety_stop")
         return decision
+
+    def emergency_release(self) -> None:
+        """Release held keys only; safe to call from a watchdog thread and never records consent.
+
+        The next call from the driving thread sees the stopped state and records the release.
+        """
+        self._input.stop()
 
     def release_all(self) -> None:
         try:

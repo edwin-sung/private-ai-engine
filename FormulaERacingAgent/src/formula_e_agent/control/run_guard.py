@@ -42,7 +42,7 @@ def assess_run_safety(context: RunSafetyContext) -> SafetyDecision:
         context.frame_age_ms is None
         or isinstance(context.frame_age_ms, bool)
         or not isinstance(context.frame_age_ms, (int, float))
-        or not math.isfinite(context.frame_age_ms)
+        or (isinstance(context.frame_age_ms, float) and not math.isfinite(context.frame_age_ms))
         or context.frame_age_ms < 0
     ):
         return SafetyDecision(False, "frame age is unavailable or invalid")

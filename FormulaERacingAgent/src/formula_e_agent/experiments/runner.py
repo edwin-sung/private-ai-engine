@@ -12,9 +12,11 @@ import sqlite3
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
+from formula_e_agent.clock import now_ns
 from formula_e_agent.control.actions import RecordedGuardedInput
 from formula_e_agent.control.owner_consent import ConsentResult
 from formula_e_agent.control.run_guard import RunSafetyContext, assess_run_safety
+from formula_e_agent.control.watchdog import LoopStalledError, LoopWatchdog
 from formula_e_agent.control.window_focus import WindowIdentity, WindowProbe
 from formula_e_agent.persistence.repository import (
     CarConfiguration,
@@ -252,6 +254,8 @@ class OfflineControlSimulation:
         probe: WindowProbe,
         lifecycle: OfflineDrivingLifecycle,
         wall_clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        watchdog_deadline_ns: int | None = None,
+        watchdog_clock: Callable[[], int] = now_ns,
     ) -> None:
         self._connection = connection
         self._run_id = run_id
@@ -262,10 +266,48 @@ class OfflineControlSimulation:
             self._keyboard, connection=connection, consent=consent, run_id=run_id,
             window=window, probe=probe, read_safety=lambda: self._safety, wall_clock=wall_clock,
         )
+        self._watchdog = (
+            None if watchdog_deadline_ns is None else LoopWatchdog(
+                self._control.emergency_release, deadline_ns=watchdog_deadline_ns,
+                clock=watchdog_clock,
+            )
+        )
+        self._watchdog_armed = False
+        self._finished = False
 
     @property
     def events(self) -> tuple[tuple[str, str], ...]:
         return tuple(self._keyboard.events)
+
+    @property
+    def watchdog(self) -> LoopWatchdog | None:
+        return self._watchdog
+
+    def start_watchdog(self, *, interval_seconds: float = 0.01) -> None:
+        """Run the watchdog on its own thread so it can release keys while the loop is blocked."""
+        if self._watchdog is None:
+            raise RuntimeError("No watchdog deadline was configured.")
+        self._watchdog.start(interval_seconds=interval_seconds)
+        self._watchdog_armed = True
+
+    def close(self) -> None:
+        if self._watchdog is not None:
+            self._watchdog.stop()
+
+    def _finish(self) -> None:
+        self._finished = True
+        if self._watchdog is not None:
+            self._watchdog.disarm()
+
+    def _check_watchdog(self) -> None:
+        if self._watchdog is None or self._finished:
+            return
+        if not self._watchdog_armed:
+            self._watchdog.arm()
+            self._watchdog_armed = True
+        self._watchdog.check()
+        if not self._watchdog.beat():
+            raise LoopStalledError("The driving loop missed its watchdog deadline.")
 
     def _stop_after_error(self, error: BaseException) -> None:
         try:
@@ -276,6 +318,7 @@ class OfflineControlSimulation:
             ) from None
 
     def interrupt(self, reason: str) -> None:
+        self._finish()
         try:
             self._lifecycle.interrupt(reason)
         except BaseException as error:
@@ -286,6 +329,7 @@ class OfflineControlSimulation:
     def step(self, safety: RunSafetyContext, observation: PlannerObservation) -> RecordedOfflineStep:
         self._safety = safety
         try:
+            self._check_watchdog()
             race = self._connection.execute(
                 "SELECT status FROM races WHERE race_id = ?", (self._run_id,)
             ).fetchone()
@@ -298,6 +342,7 @@ class OfflineControlSimulation:
             )
             action = recorded.decision.action
             if action == "stop":
+                self._finish()
                 self._control.stop("safety_stop")
                 outcome = {"status": "stopped", "reason": recorded.decision.reason}
             else:
@@ -310,12 +355,17 @@ class OfflineControlSimulation:
                 if gate.allowed:
                     outcome = {"status": "simulated", "reason": gate.reason}
                 else:
+                    self._finish()
                     self._lifecycle.interrupt(gate.reason)
                     outcome = {"status": "blocked", "reason": gate.reason}
             complete_driving_decision(self._connection, recorded.decision_id, outcome=outcome)
             return recorded
         except BaseException as error:
-            self._lifecycle.interrupt("offline simulation failed")
+            self._finish()
+            self._lifecycle.interrupt(
+                "driving loop stalled" if isinstance(error, LoopStalledError)
+                else "offline simulation failed"
+            )
             self._stop_after_error(error)
             raise
 

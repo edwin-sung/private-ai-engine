@@ -149,26 +149,27 @@ def _observed_end_reason(
         else "verifying... your previous leaderboard result stays unchanged until acceptance."
     )
     normalized = " ".join(text.casefold().split())
-    heading = "battery empty in calais"
-    detail = "battery empty (0%). the car rolled to a halt."
     remainder = normalized[len(prefix):].lstrip() if normalized.startswith(prefix) else ""
-    if (
-        normalized.count("battery empty") == 2
-        and "wrecked at sea, calais to dover" not in normalized
-        and remainder.startswith(heading)
-        and remainder[len(heading):].lstrip().startswith(detail)
-    ):
-        return "charge_empty"
-    heading = "wrecked at sea, calais to dover"
-    detail = "collision with floating cargo used your last hit. 0% charge remained."
-    if (
-        normalized.count(heading) == 1
-        and normalized.count(detail) == 1
-        and "battery empty" not in normalized
-        and remainder.startswith(heading)
-        and remainder[len(heading):].lstrip().startswith(detail)
-    ):
-        return "ended_after_hit"
+    patterns: tuple[tuple[str, str, Literal["charge_empty", "ended_after_hit"]], ...] = (
+        ("battery empty in calais", "battery empty (0%). the car rolled to a halt.", "charge_empty"),
+        ("wrecked at sea, calais to dover",
+         "collision with floating cargo used your last hit. 0% charge remained.", "ended_after_hit"),
+        ("wrecked in calais",
+         "collision with traffic cone used your last hit. 0% charge remained.", "ended_after_hit"),
+    )
+    for heading, detail, reason in patterns:
+        if (
+            normalized.count(heading) == 1
+            and normalized.count(detail) == 1
+            and normalized.count("battery empty") == (2 if reason == "charge_empty" else 0)
+            and remainder.startswith(heading)
+            and remainder[len(heading):].lstrip().startswith(detail)
+            and all(
+                other_heading not in normalized and other_detail not in normalized
+                for other_heading, other_detail, _ in patterns if other_heading != heading
+            )
+        ):
+            return reason
     return None
 
 

@@ -158,7 +158,7 @@ def frame_event(value, session_id=1, timestamp=100.0):
 
 @pytest.fixture
 def screencast(monkeypatch):
-    monkeypatch.setattr("formula_e_agent.capture.frame_source.time.monotonic_ns", lambda: 20_000_000_000)
+    monkeypatch.setattr("formula_e_agent.capture.frame_source.now_ns", lambda: 20_000_000_000)
     session = FakeCDPSession()
     source = ScreencastSource(
         session,

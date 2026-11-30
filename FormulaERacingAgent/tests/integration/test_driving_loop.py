@@ -1,12 +1,18 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import sqlite3
+import time
 
+import numpy as np
 import pytest
 
+from formula_e_agent.capture.frame_source import ScreencastObservation
+from formula_e_agent.capture.freshness import CaptureLatencyCalibration, estimate_frame_age
 from formula_e_agent.control.run_guard import RunSafetyContext
+from formula_e_agent.control.safety_context import build_safety_context
 from formula_e_agent.control import actions
 from formula_e_agent.control.actions import RecordedGuardedInput
+from formula_e_agent.control.watchdog import LoopStalledError
 from formula_e_agent.control.owner_consent import (
     release_recorded_run_consent,
     request_and_record_run_consent,
@@ -14,8 +20,11 @@ from formula_e_agent.control.owner_consent import (
 from formula_e_agent.control import owner_consent
 from formula_e_agent.control.window_focus import WindowIdentity
 from formula_e_agent.experiments import runner
+from formula_e_agent.experiments.finalisation import finalise_race
 from formula_e_agent.experiments.runner import OfflineControlSimulation, OfflineDrivingLifecycle, record_offline_step
 from formula_e_agent.perception.game_state import GameScreen
+from formula_e_agent.perception.hud import HudObservation, ResultObservation, ResultTelemetry
+from formula_e_agent.perception.running_state import RunningStateTracker
 from formula_e_agent.persistence.database import open_database
 from formula_e_agent.persistence.repository import (
     CarConfiguration,
@@ -128,6 +137,34 @@ def test_recorded_guard_revokes_and_records_consent_on_focus_loss(recorded_contr
     probe.foreground = 100
     assert not control.hold("jump").allowed
     assert keyboard.events == [("down", "Up"), ("up", "Up")]
+
+
+def test_recorded_guard_releases_and_records_extremely_stale_frame(recorded_control):
+    database, confirmation, keyboard, _, control = recorded_control
+    assert control.hold("lane_up").allowed
+    control._read_safety = lambda: replace(SAFE, frame_age_ms=10**400)
+
+    decision = control.hold("jump")
+
+    assert not decision.allowed
+    assert decision.reason == "the latest frame is stale"
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
+
+
+def test_recorded_emergency_release_frees_keys_without_touching_the_database(recorded_control):
+    database, confirmation, keyboard, _, control = recorded_control
+    assert control.hold("lane_up").allowed
+
+    control.emergency_release()
+
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason is None
+    assert not control.hold("jump").allowed
+    assert keyboard.events == [("down", "Up"), ("up", "Up")]
+    assert load_control_confirmation(database, confirmation.confirmation_id).release_reason == "safety_stop"
 
 
 def test_recorded_guard_activates_only_once_before_control(recorded_control):
@@ -317,7 +354,7 @@ def test_recorded_guard_detects_withdrawal_during_window_verification(recorded_c
 def test_recorded_guard_accounts_for_safety_check_time(recorded_control, monkeypatch, elapsed_ns, allowed):
     database, confirmation, keyboard, _, control = recorded_control
     clock_values = iter((1_000_000_000, 1_000_000_000 + elapsed_ns))
-    monkeypatch.setattr(actions.time, "monotonic_ns", lambda: next(clock_values))
+    monkeypatch.setattr(actions, "now_ns", lambda: next(clock_values))
 
     decision = control.hold("jump")
 
@@ -332,7 +369,7 @@ def test_recorded_guard_accounts_for_safety_check_time(recorded_control, monkeyp
 def test_recorded_guard_stops_on_backwards_safety_clock(recorded_control, monkeypatch):
     _, confirmation, keyboard, _, control = recorded_control
     clock_values = iter((1_000_000_000, 999_999_999))
-    monkeypatch.setattr(actions.time, "monotonic_ns", lambda: next(clock_values))
+    monkeypatch.setattr(actions, "now_ns", lambda: next(clock_values))
 
     with pytest.raises(ValueError, match="clock"):
         control.hold("jump")
@@ -346,7 +383,7 @@ def test_slow_safety_check_revokes_consent_and_releases_held_key(recorded_contro
     database, confirmation, keyboard, _, control = recorded_control
     assert control.hold("lane_up").allowed
     clock_values = iter((1_000_000_000, 1_090_000_000))
-    monkeypatch.setattr(actions.time, "monotonic_ns", lambda: next(clock_values))
+    monkeypatch.setattr(actions, "now_ns", lambda: next(clock_values))
 
     assert not control.refresh().allowed
     assert confirmation.grant is not None
@@ -359,7 +396,7 @@ def test_elapsed_time_does_not_make_an_invalid_frame_age_valid(recorded_control,
     _, _, keyboard, _, control = recorded_control
     control._read_safety = lambda: replace(SAFE, frame_age_ms=-1)
     clock_values = iter((1_000_000_000, 1_010_000_000))
-    monkeypatch.setattr(actions.time, "monotonic_ns", lambda: next(clock_values))
+    monkeypatch.setattr(actions, "now_ns", lambda: next(clock_values))
 
     assert not control.hold("jump").allowed
     assert keyboard.events == []
@@ -545,8 +582,7 @@ def lifecycle():
     )
 
 
-@pytest.fixture
-def simulation(recorded_control):
+def build_simulation(recorded_control, **options):
     database, confirmation, _, probe, _ = recorded_control
     save_car_configuration(database, CarConfiguration(
         "config", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
@@ -561,8 +597,34 @@ def simulation(recorded_control):
         window=WindowIdentity(100, 200, "Game", r"C:\Edge\msedge.exe"),
         probe=probe, lifecycle=lifecycle(),
         wall_clock=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc),
+        **options,
     )
     return database, confirmation, probe, instance
+
+
+@pytest.fixture
+def simulation(recorded_control):
+    return build_simulation(recorded_control)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now_ns = 1_000_000_000
+
+    def __call__(self):
+        return self.now_ns
+
+    def advance_ms(self, milliseconds):
+        self.now_ns += milliseconds * 1_000_000
+
+
+@pytest.fixture
+def watched(recorded_control):
+    clock = FakeClock()
+    database, confirmation, probe, instance = build_simulation(
+        recorded_control, watchdog_deadline_ns=250_000_000, watchdog_clock=clock
+    )
+    return database, confirmation, clock, instance
 
 
 def test_offline_simulation_records_proposals_and_only_simulated_events(simulation):
@@ -623,6 +685,51 @@ def test_offline_simulation_hit_stops_and_never_resumes(simulation):
     assert instance.events == (("down", "Up"), ("up", "Up"))
 
 
+def test_recorded_perception_chain_drives_then_stops_when_the_run_time_freezes(simulation):
+    database, confirmation, _, instance = simulation
+    tracker = RunningStateTracker()
+    calibration = CaptureLatencyCalibration.from_samples(
+        [20.0] * 30, scope="game", calibrated_at_ns=0, valid_for_ns=60_000_000_000
+    )
+    frame = np.zeros((1, 1, 3), np.uint8)
+
+    def context(at_ms, run_time):
+        now_ns = at_ms * 1_000_000
+        hud = tracker.observe(
+            HudObservation(charge_percent=80.0, velocity_kmh=120.0, run_time_seconds=run_time,
+                           distance_km=run_time * 10),
+            observed_at_ns=now_ns,
+        )
+        age = estimate_frame_age(
+            ScreencastObservation(frame, now_ns - 10_000_000, None),
+            now_ns=now_ns, calibration=calibration, scope="game",
+        )
+        return build_safety_context(
+            hud, age, owner_enabled=True, organiser_permission=True, visible=True,
+            native_foreground_verified=True, run_consent_active=True, hits_taken=0,
+        )
+
+    # The first observation can never be running, so the loop must warm the tracker up before it steps.
+    assert context(1000, 3.0).screen is GameScreen.UNKNOWN
+    assert instance.step(context(1100, 3.1), OBSERVATION).decision.action == "lane_up"
+    assert instance.step(context(1200, 3.2), OBSERVATION).decision.action == "lane_up"
+    assert instance.events == (("down", "Up"),)
+
+    assert instance.step(context(1600, 3.2), OBSERVATION).decision.action == "lane_up"
+    stopped = instance.step(context(1800, 3.2), OBSERVATION)
+
+    assert (stopped.decision.action, stopped.decision.reason) == ("stop", "the game is not in a running state")
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+    assert confirmation.grant is not None and confirmation.grant.release_reason == "safety_stop"
+    result = ResultObservation("verified", ResultTelemetry(hits_taken=0, running_time_seconds=3.2), "charge_empty")
+    ended = finalise_race(
+        database, "run-1", result=result, final_hud=HudObservation(distance_km=32.0),
+        finish_observed=False, ended_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+    )
+    assert ended.outcome == "ended"
+    assert database.execute("SELECT status FROM races WHERE race_id = 'run-1'").fetchone()[0] == "ended"
+
+
 @pytest.mark.parametrize("unsafe", [
     replace(SAFE, screen=GameScreen.RESULT),
     replace(SAFE, screen=GameScreen.PAUSED),
@@ -681,6 +788,80 @@ def test_offline_simulation_invalid_interruption_still_stops(simulation):
     assert confirmation.grant.release_reason == "safety_stop"
     assert instance.step(SAFE, OBSERVATION).decision.action == "stop"
     assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+def test_the_watchdog_is_off_unless_a_deadline_is_requested(simulation):
+    assert simulation[3].watchdog is None
+
+
+def test_steps_inside_the_deadline_keep_the_run_going(watched):
+    _, confirmation, clock, instance = watched
+    for _ in range(4):
+        assert instance.step(SAFE, OBSERVATION).decision.action == "lane_up"
+        clock.advance_ms(200)
+
+    assert not instance.watchdog.tripped
+    assert confirmation.grant is not None and confirmation.grant.release_reason is None
+
+
+def test_a_late_step_is_a_stall_that_releases_keys_and_revokes_consent(watched):
+    database, confirmation, clock, instance = watched
+    instance.step(SAFE, OBSERVATION)
+    clock.advance_ms(300)
+
+    with pytest.raises(LoopStalledError):
+        instance.step(SAFE, OBSERVATION)
+
+    assert instance.watchdog.tripped and instance.watchdog.release_confirmed
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+    assert confirmation.grant is not None
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert len(load_driving_decisions(database, "run-1")) == 1
+    stopped = instance.step(SAFE, OBSERVATION)
+    assert (stopped.decision.action, stopped.decision.reason) == ("stop", "driving loop stalled")
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+def test_a_watchdog_trip_between_steps_releases_keys_before_the_next_step(watched):
+    _, confirmation, clock, instance = watched
+    instance.step(SAFE, OBSERVATION)
+    clock.advance_ms(300)
+
+    assert instance.watchdog.check()
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+    assert confirmation.grant is not None and confirmation.grant.release_reason is None
+    with pytest.raises(LoopStalledError):
+        instance.step(SAFE, OBSERVATION)
+
+    assert confirmation.grant.release_reason == "safety_stop"
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+
+
+def test_a_finished_run_is_not_reported_as_a_stall(watched):
+    _, _, clock, instance = watched
+    instance.step(SAFE, OBSERVATION)
+    assert instance.step(replace(SAFE, hits_taken=1), OBSERVATION).decision.action == "stop"
+    clock.advance_ms(5_000)
+
+    assert instance.step(SAFE, OBSERVATION).decision.action == "stop"
+    assert not instance.watchdog.tripped
+
+
+def test_the_watchdog_thread_releases_keys_while_the_loop_is_blocked(recorded_control):
+    _, _, _, instance = build_simulation(
+        recorded_control, watchdog_deadline_ns=50_000_000
+    )
+    instance.step(SAFE, OBSERVATION)
+    instance.start_watchdog(interval_seconds=0.005)
+    try:
+        deadline = time.monotonic() + 2.0
+        while instance.events != (("down", "Up"), ("up", "Up")) and time.monotonic() < deadline:
+            time.sleep(0.005)
+    finally:
+        instance.close()
+
+    assert instance.events == (("down", "Up"), ("up", "Up"))
+    assert instance.watchdog.tripped
 
 
 def test_offline_simulation_rejects_nonrunning_race_and_releases_keys(simulation):

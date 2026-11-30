@@ -24,6 +24,10 @@ WRECKED_AT_SEA = (
     "WRECKED AT SEA, CALAIS TO DOVER"
     "Collision with floating cargo used your last hit. 0% charge remained."
 )
+WRECKED_IN_CALAIS = (
+    "WRECKED IN CALAIS"
+    "Collision with traffic cone used your last hit. 0% charge remained."
+)
 
 
 @pytest.mark.parametrize("prefix", [PENDING_PREFIX, "Run verified and saved."])
@@ -53,6 +57,13 @@ def test_observed_wrecked_result_is_a_hit_ending_not_charge_empty():
     assert result.telemetry.hits_taken is None
 
 
+@pytest.mark.parametrize("prefix", [PENDING_PREFIX, "Run verified and saved."])
+def test_observed_traffic_cone_collision_is_a_hit_ending(prefix):
+    result = parse_visible_result(prefix + "\n" + WRECKED_IN_CALAIS)
+    assert result.observed_end_reason == "ended_after_hit"
+    assert result.telemetry.hits_taken is None
+
+
 @pytest.mark.parametrize("text", [
     "Previous result: " + EMPTY_CALIAS,
     PENDING_PREFIX + "Battery empty in Calais",
@@ -65,6 +76,12 @@ def test_observed_wrecked_result_is_a_hit_ending_not_charge_empty():
     "Previous result: " + WRECKED_AT_SEA,
     "Run verified and saved." + WRECKED_AT_SEA + EMPTY_CALIAS,
     "Run verified and saved." + EMPTY_CALIAS + WRECKED_AT_SEA,
+    PENDING_PREFIX + WRECKED_IN_CALAIS + WRECKED_IN_CALAIS,
+    PENDING_PREFIX + WRECKED_IN_CALAIS + EMPTY_CALIAS,
+    PENDING_PREFIX + EMPTY_CALIAS + WRECKED_IN_CALAIS,
+    PENDING_PREFIX + WRECKED_AT_SEA + WRECKED_IN_CALAIS,
+    PENDING_PREFIX + WRECKED_IN_CALAIS + WRECKED_AT_SEA,
+    PENDING_PREFIX + "WRECKED IN CALAISCollision with a tyre used your last hit. 0% charge remained.",
 ])
 def test_unrecognized_or_ambiguous_end_evidence_is_unknown(text):
     assert parse_visible_result(text).observed_end_reason is None

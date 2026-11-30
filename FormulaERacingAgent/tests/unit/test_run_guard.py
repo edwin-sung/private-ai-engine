@@ -63,6 +63,20 @@ def test_run_guard_defaults_to_disabled():
     assert not assess_run_safety(context).allowed
 
 
+@pytest.mark.parametrize(("age", "reason"), [
+    (10**400, "the latest frame is stale"),
+    (-(10**400), "frame age is unavailable or invalid"),
+])
+def test_run_guard_rejects_extreme_integer_frame_ages(age, reason):
+    decision = assess_run_safety(safe_context(
+        frame_age_ms=age, native_foreground_verified=True, run_consent_active=True,
+        capture_freshness_verified=True,
+    ))
+
+    assert not decision.allowed
+    assert decision.reason == reason
+
+
 def test_run_guard_requires_native_foreground_and_run_scoped_consent_by_default():
     decision = assess_run_safety(safe_context())
 

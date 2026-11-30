@@ -46,8 +46,8 @@ timestamps ahead of the local wall clock. Do not use these observations to autho
 and viewport scaling must also be verified by the caller.
 
 The partial HUD reader recognizes documented charge/power, velocity, run-time and paired route-distance text formats and visible
-status and pause/result/finish indicators. Missing or conflicting values remain unknown; it does not identify a
-running state. The catalogue's text-based screen detector also leaves an otherwise unrecognized screen unknown;
+status and pause/result/finish indicators. Missing or conflicting values remain unknown; the reader itself does not identify a
+running state (the separate `RunningStateTracker` does so only while the run time advances). The catalogue's text-based screen detector also leaves an otherwise unrecognized screen unknown;
 charge and distance text alone do not prove a running race. The offline-tested result reader parses observed verification and telemetry text only from the visible
 result panel; an observed verification message is not proof of association with a recorded race. Image-only fallback,
 route-stop position and live HUD/result comparison remain outstanding. Neither reader is exposed by the CLI.
@@ -184,6 +184,7 @@ To evaluate a fixed, owner-selected set of stored attempts, or all recorded atte
 .\.venv\Scripts\python.exe -m formula_e_agent policy-history POLICY_ID
 .\.venv\Scripts\python.exe -m formula_e_agent policy-progress POLICY_ID CONFIGURATION_ID
 .\.venv\Scripts\python.exe -m formula_e_agent compare-policy-snapshots BASELINE_SNAPSHOT_ID CANDIDATE_SNAPSHOT_ID
+.\.venv\Scripts\python.exe -m formula_e_agent compare-sample-improvement BASELINE_SNAPSHOT_ID CANDIDATE_SNAPSHOT_ID
 ```
 
 Each selected ID must belong to that policy and configuration. `--all-attempts` cannot be combined with selected
@@ -192,7 +193,9 @@ establish that every actual attempt was recorded. The report includes the evalua
 known started attempts, including hits, invalid and interrupted runs. If a start time is unknown or invalid, the
 rate is unknown and the command exits with code 2. Selecting only successful attempts would bias the result; this
 command rejects mixed route targets but does not establish that the selection is complete, representative or
-meets the 20-attempt targets. By default evaluation does not save a snapshot; `--save` records the selected race
+meets the 20-attempt targets. The `sample_targets` fields check the minimum 20 known-start attempts and the
+50% baseline and 90% final thresholds on the selected sample; they are unknown if the rate is unknown and do
+not verify SC-004 or SC-005. By default evaluation does not save a snapshot; `--save` records the selected race
 facts, evaluation, selection mode, rule version and UTC time. Even an unknown rate is saved when requested, while still returning
 exit code 2. `policy-history` lists the policy ancestry and stored snapshots for that policy; they preserve evidence after race records change, but
 do not establish comparable conditions or learning. Snapshot creation fails explicitly if evidence contains
@@ -206,6 +209,12 @@ The best-time delta is available only when both best distances match. Empty samp
 unknown. Matching IDs and targets do not prove that the setup or conditions were comparable; the chosen samples
 may overlap or be biased. Policy metadata and training-run counts in the report are current, not historical
 snapshot values.
+
+`compare-sample-improvement` accepts different configurations and replays the saved evidence, rejecting
+different known route targets and unsupported or inconsistent snapshots. It compares the best clean verified
+distance, or the fastest clean verified full-route time when both samples contain a finish, against 10%.
+Missing results and a zero baseline distance make the result unknown. The reported threshold is sample
+arithmetic, not proof of SC-006: selections, fitted configurations and comparable conditions are not verified.
 
 `policy-progress` replays saved snapshots for the selected configuration across the specified policy's ancestry,
 in evaluation-time order. It includes the target distance and sample-specific clean-run rate, ranking, mean
@@ -361,7 +370,7 @@ Do not include credentials, session data or personal information.
 The separate mockable key boundary reports both an input/safety failure and a failed release, keeping an
 uncertain release pending for retry. A safety denial, invalid action or input/release failure permanently
 stops that boundary; later safe-looking inputs cannot resume it. This does not revoke consent or establish a
-new run, and the boundary is not a continuous monitor and has no live keyboard adapter.
+new run, and the boundary is not a continuous monitor on its own (the loop watchdog is a separate, unconnected piece).
 An offline sequential wrapper combines that boundary with recorded run consent and a native-window probe.
 On a detected safety denial, safety-read failure or explicit stop it revokes consent before attempting key
 release, then records the release. Its optional, one-time window activation verifies recorded consent before
@@ -369,13 +378,22 @@ and after the request, and stops on denial or withdrawal. The consent prompt nam
 warns that Space starts a scored run and must not be pressed on the result screen. Cleanup failures are
 reported and can be retried. Focus is only checked at
 call time, other safety facts remain caller-supplied, and
-there is no atomic focus/consent-to-input guarantee, continuous monitor or live keyboard adapter. It must not
+there is no atomic focus/consent-to-input guarantee or continuous monitor, and the SendInput adapter has not been
+used with the game. It must not
 be used to authorize driving.
 An offline control simulation connects the proposal lifecycle and that wrapper using only an in-memory
 keyboard. It records outcomes as simulated, blocked or stopped, never as delivered game actions. Caller-supplied
 observations and safety facts, point-in-time focus checks and simulated events do not establish live-control
-safety. It requires a running race record, supports explicit interruption, has no continuous monitor and
-cannot restart or drive the game.
+safety. It requires a running race record, supports explicit interruption, can optionally use the loop watchdog
+(`watchdog_deadline_ns`, `start_watchdog`, `close`), and cannot restart or drive the game.
+The offline live-readiness building blocks are `capture.freshness` (calibrated frame age),
+`perception.running_state` (running only while the run time advances; warm it up before stepping the lifecycle),
+`control.safety_context.build_safety_context` (fail-closed assembly of the guard facts),
+`control.keyboard.SendInputKeyboard` (an unconnected SendInput adapter that must only sit behind the guarded
+wrappers), `control.watchdog.LoopWatchdog` (releases held keys after a missed 250 ms deadline) and
+`experiments.finalisation` (classifies a verified result and finalises or interrupts a running race). Their limits,
+calibration thresholds and deadlines are untested against the game; a live calibration, running-state check,
+run-hit perception and window-probe validation are still required.
 Unknown frame ages can be recorded as null; they never authorize control. Opening a database with the standard
 older decision schema migrates it transactionally, preserving existing records and schema objects. An unsupported
 custom decision schema fails explicitly and must be inspected before retrying.
@@ -431,6 +449,52 @@ excluded. Neither the rate nor the per-pass count establishes the SC-010 thresho
 
 The browser profile is dedicated to this project, persists only on the local workstation and is excluded from
 version control. Treat it as sensitive because it contains authenticated session data.
+
+## Supervised live-readiness checks
+
+These four commands prepare a supervised session. They only observe: none sends a key, clicks, starts or restarts a
+race, or authorizes driving. Run them from `FormulaERacingAgent` with the game loaded in the dedicated Edge window.
+Exit code 0 means the check passed, 1 means it ran and failed, 2 means it could not run or its options were refused.
+
+1. **Window identity.** Click the game window, then run it with the text its title must contain:
+
+   ```powershell
+   python -m formula_e_agent check-window --title-contains "<text from the game window title>"
+   ```
+
+   It waits `--start-delay-seconds` (default 5) so you can bring the window to the foreground, pins that Edge
+   window by process and handle, then re-verifies it `--samples` times. It never activates a window, never repeats
+   the title of a window it rejects, and does not show that the page inside is the game.
+2. **Capture latency.** On a screen with no race in progress:
+
+   ```powershell
+   python -m formula_e_agent check-capture-latency --allow-page-overlay
+   ```
+
+   This times the page's own screencast by briefly covering the page with a magenta marker that ignores the pointer,
+   then removing it. The flag is required because it temporarily changes what the page shows; nothing in the page is
+   read. The figures measure page change to frame arrival, not monitor display lag. A calibration lives in one
+   process's clock, so a driving process must measure its own at start-up; this command shows whether the stream is
+   fast and steady enough (at least 30 samples, none above 50 ms, no timeouts) and what the distribution looks like.
+3. **Running state.** Watch the HUD while you run or stop the game yourself, once with each expectation:
+
+   ```powershell
+   python -m formula_e_agent check-running-state --expect not_running --duration-seconds 10
+   python -m formula_e_agent check-running-state --expect running --duration-seconds 15 --output running.json
+   ```
+
+   It reports how the tracker classified each HUD reading, including dropouts after the first running sample and
+   run-time regressions. `--output` records the readings to a new file and never overwrites one.
+4. **Tuning offline.** Re-judge a recording with another stall window without touching the game:
+
+   ```powershell
+   python -m formula_e_agent replay-running-state running.json --stall-ms 750 --expect running
+   ```
+
+The default stall window (500 ms) and watchdog deadline (250 ms) are untuned, and these checks do not perceive hits
+taken, supply an organiser reference or grant per-run consent. Live driving stays disabled until all of them are met.
+Frame ages, deadlines and stall windows all use `formula_e_agent.clock.now_ns` (a high-resolution clock): on Windows
+Python 3.12, `time.monotonic_ns` only ticks every 15.6 ms.
 
 ## Catalogue visible game information
 

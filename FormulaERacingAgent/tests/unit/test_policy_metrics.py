@@ -15,7 +15,9 @@ from formula_e_agent.persistence.repository import (
     load_policy_evaluation_snapshots,
     save_car_configuration,
 )
-from formula_e_agent.reporting.summaries import load_policy_progress
+from formula_e_agent.reporting.summaries import (
+    clean_run_sample_targets, compare_sample_improvement, load_policy_progress,
+)
 
 
 @pytest.fixture
@@ -61,6 +63,31 @@ def test_fixed_attempts_include_unsuccessful_started_runs_in_denominator(databas
     assert result.clean_runs == 1
     assert result.clean_run_rate == 0.25
     assert [race.race_id for race in result.ranking.ranked] == ["clean"]
+
+
+@pytest.mark.parametrize(
+    ("attempts", "clean", "baseline_meets", "final_meets"),
+    [(19, 19, False, False), (20, 9, False, False), (20, 10, True, False),
+     (20, 17, True, False), (20, 18, True, True)],
+)
+def test_clean_run_sample_targets_require_twenty_attempts_and_exact_rates(
+    database, attempts, clean, baseline_meets, final_meets,
+):
+    for index in range(attempts):
+        insert_attempt(
+            database, f"run-{index:02}", reason="charge_empty" if index < clean else "ended_after_hit",
+            hits=0 if index < clean else 1,
+        )
+    targets = clean_run_sample_targets(evaluate_policy_attempts(database, "policy-1", "config", None))
+    assert targets.baseline_50_percent is baseline_meets
+    assert targets.final_90_percent is final_meets
+
+
+def test_clean_run_sample_targets_remain_unknown_when_start_is_unknown(database):
+    insert_attempt(database, "unknown", started=False)
+    targets = clean_run_sample_targets(evaluate_policy_attempts(database, "policy-1", "config", None))
+    assert targets.baseline_50_percent is None
+    assert targets.final_90_percent is None
 
 
 def test_all_attempts_include_failures_and_unknown_starts_without_other_policies(database):
@@ -313,6 +340,152 @@ def test_compare_snapshots_uses_saved_evidence_and_preserves_selection(database)
     assert database.execute(
         "SELECT notes FROM policy_versions WHERE policy_version_id = 'policy-1'"
     ).fetchone()["notes"] is None
+
+
+@pytest.mark.parametrize(
+    ("baseline_distance", "candidate_distance", "baseline_time", "candidate_time",
+     "both_finished", "metric", "improvement", "meets"),
+    [
+        (1000, 1100, 100, 110, False, "distance", 0.1, True),
+        (1000, 1099, 100, 90, False, "distance", 0.099, False),
+        (1480, 1480, 100, 90, True, "finish_time", 0.1, True),
+        (1480, 1480, 100, 91, True, "finish_time", 0.09, False),
+        (0, 100, 100, 100, False, "distance", None, None),
+    ],
+)
+def test_sample_improvement_uses_sc006_metric_and_exact_threshold(
+    database, baseline_distance, candidate_distance, baseline_time, candidate_time,
+    both_finished, metric, improvement, meets,
+):
+    insert_attempt(database, "baseline-run")
+    insert_attempt(database, "candidate-run", policy="policy-2")
+    reason = "reached_cambridge" if both_finished else "charge_empty"
+    database.execute(
+        "UPDATE races SET distance_completed = ?, duration_seconds = ?, end_reason = ? WHERE race_id = ?",
+        (baseline_distance, baseline_time, reason, "baseline-run"),
+    )
+    database.execute(
+        "UPDATE races SET distance_completed = ?, duration_seconds = ?, end_reason = ? WHERE race_id = ?",
+        (candidate_distance, candidate_time, reason, "candidate-run"),
+    )
+    database.commit()
+    for policy, race, snapshot in (
+        ("policy-1", "baseline-run", "baseline"), ("policy-2", "candidate-run", "candidate")
+    ):
+        record_policy_evaluation(
+            database, policy, "config", (race,), snapshot_id=snapshot,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+
+    comparison = compare_sample_improvement(database, "baseline", "candidate")
+
+    assert comparison.metric == metric
+    if improvement is None:
+        assert comparison.relative_improvement is None
+    else:
+        assert comparison.relative_improvement == pytest.approx(improvement)
+    assert comparison.sample_meets_10_percent is meets
+
+
+def test_sample_improvement_accepts_different_configurations_and_excludes_hit_runs(database):
+    save_car_configuration(database, CarConfiguration(
+        "final", "2026-11-26T00:00:00+00:00", {}, {}, "experiment"
+    ))
+    insert_attempt(database, "baseline-run")
+    insert_attempt(database, "candidate-run", policy="policy-2")
+    insert_attempt(database, "candidate-hit", policy="policy-2", reason="ended_after_hit", hits=1)
+    database.execute("UPDATE races SET configuration_id = 'final' WHERE policy_version_id = 'policy-2'")
+    database.execute("UPDATE races SET distance_completed = 1100 WHERE race_id = 'candidate-run'")
+    database.execute("UPDATE races SET distance_completed = 1400 WHERE race_id = 'candidate-hit'")
+    database.commit()
+    for policy, config, attempts, snapshot in (
+        ("policy-1", "config", ("baseline-run",), "baseline"),
+        ("policy-2", "final", ("candidate-run", "candidate-hit"), "candidate"),
+    ):
+        record_policy_evaluation(
+            database, policy, config, attempts, snapshot_id=snapshot,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+
+    comparison = compare_sample_improvement(database, "baseline", "candidate")
+    assert comparison.candidate_best.race_id == "candidate-run"
+    assert comparison.sample_meets_10_percent is True
+
+
+def test_sample_improvement_remains_unknown_without_clean_results(database):
+    insert_attempt(database, "baseline-run")
+    insert_attempt(database, "candidate-hit", policy="policy-2", reason="ended_after_hit", hits=1)
+    for policy, race, snapshot in (
+        ("policy-1", "baseline-run", "baseline"), ("policy-2", "candidate-hit", "candidate")
+    ):
+        record_policy_evaluation(
+            database, policy, "config", (race,), snapshot_id=snapshot,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    comparison = compare_sample_improvement(database, "baseline", "candidate")
+    assert comparison.candidate_best is None
+    assert comparison.metric is None
+    assert comparison.sample_meets_10_percent is None
+
+
+def test_sample_improvement_uses_distance_if_only_one_sample_finished(database):
+    insert_attempt(database, "baseline-run")
+    insert_attempt(database, "candidate-run", policy="policy-2")
+    database.execute(
+        "UPDATE races SET distance_completed = 1480, end_reason = 'reached_cambridge' WHERE race_id = 'candidate-run'"
+    )
+    database.commit()
+    for policy, race, snapshot in (
+        ("policy-1", "baseline-run", "baseline"), ("policy-2", "candidate-run", "candidate")
+    ):
+        record_policy_evaluation(
+            database, policy, "config", (race,), snapshot_id=snapshot,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    comparison = compare_sample_improvement(database, "baseline", "candidate")
+    assert comparison.metric == "distance"
+    assert comparison.relative_improvement == pytest.approx(0.48)
+    assert comparison.sample_meets_10_percent is True
+
+
+def test_sample_improvement_uses_fastest_full_route_results(database):
+    insert_attempt(database, "baseline-run")
+    insert_attempt(database, "candidate-slower", policy="policy-2")
+    insert_attempt(database, "candidate-faster", policy="policy-2")
+    database.execute("UPDATE races SET distance_completed = 1480, end_reason = 'reached_cambridge'")
+    database.execute("UPDATE races SET distance_completed = 1481 WHERE race_id = 'candidate-slower'")
+    database.execute("UPDATE races SET duration_seconds = 90 WHERE race_id = 'candidate-faster'")
+    database.commit()
+    for policy, attempts, snapshot in (
+        ("policy-1", ("baseline-run",), "baseline"),
+        ("policy-2", ("candidate-slower", "candidate-faster"), "candidate"),
+    ):
+        record_policy_evaluation(
+            database, policy, "config", attempts, snapshot_id=snapshot,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    comparison = compare_sample_improvement(database, "baseline", "candidate")
+    assert comparison.candidate_best.race_id == "candidate-faster"
+    assert comparison.relative_improvement == pytest.approx(0.1)
+    assert comparison.sample_meets_10_percent is True
+
+
+def test_sample_improvement_rejects_mixed_targets_and_identical_snapshots(database):
+    insert_attempt(database, "baseline-run")
+    insert_attempt(database, "candidate-run", policy="policy-2")
+    database.execute("UPDATE races SET target_distance = 1500 WHERE race_id = 'candidate-run'")
+    database.commit()
+    for policy, race, snapshot in (
+        ("policy-1", "baseline-run", "baseline"), ("policy-2", "candidate-run", "candidate")
+    ):
+        record_policy_evaluation(
+            database, policy, "config", (race,), snapshot_id=snapshot,
+            created_at="2026-11-26T01:00:00+00:00",
+        )
+    with pytest.raises(ValueError, match="different target"):
+        compare_sample_improvement(database, "baseline", "candidate")
+    with pytest.raises(ValueError, match="distinct"):
+        compare_sample_improvement(database, "baseline", "baseline")
 
 
 def test_compare_snapshots_reports_unknown_and_rejects_mixed_targets(database):

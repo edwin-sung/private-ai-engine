@@ -190,7 +190,9 @@ verification remain unknown. It does not bind results to a race. Conflicting or 
 unknown. The specific observed "Battery empty in Calais" heading and 0% explanation yield charge-empty
 evidence even with a hit or pending verification. This was checked against
 the permitted recorded result text. The visible "Wrecked at sea, Calais to Dover" floating-cargo collision
-is also recognized as a hit-ending, without inventing its telemetry hit count; other endings remain unknown. These observations do not
+is also recognized as a hit-ending, without inventing its telemetry hit count. The observed "Wrecked in Calais"
+traffic-cone collision is likewise recognized as a hit-ending; other endings and conflicting or repeated end
+descriptions remain unknown. These observations do not
 classify or update a race. An unrecognized screen is never
 classified as running. Live HUD/result comparison, route position,
 image-only fallback and the remaining screen tests are not implemented or verified.
@@ -220,6 +222,12 @@ missed four and produced no extra or ambiguous candidates. At saturation 70, all
 regularly spaced frames from that recording, all 25 approximately marked cones matched, also with no extra or
 ambiguous candidates. These use a same-lane horizontal overlap threshold of 0.3. Both samples informed tuning;
 they are not independent validation and do not establish accuracy or a safe lane.
+On 12 previously saved track crops, the current threshold matched 26 of
+28 approximately marked cones and missed one visible and one partly obscured cone, with no extra or ambiguous
+candidates at the same overlap threshold. Their provenance and independence are unverified; this small check
+does not establish representative accuracy.
+An experimental width check recovered the visible miss on those crops but introduced three extra candidates;
+it was not adopted. The remaining partly obscured miss and false-positive risks still require broader evidence.
 The offline `inspect-player` command searches a caller-supplied same-scale template and reports bounded,
 suppressed appearance candidates without claiming player identity or lane. Given caller-supplied lane edges,
 it additionally maps a single non-truncated reported match wholly contained in a lane to a candidate lane;
@@ -319,6 +327,8 @@ The wrapper reads supplied safety facts before verifying foreground identity and
 the safety-check duration to a valid supplied frame age and stops on a backwards monotonic clock. This prevents
 the check itself from hiding an already-stale reading, but cannot verify the supplied age or capture time, track
 time after the check, or make the checks atomic with input.
+Extreme integer frame ages are denied as stale or invalid without converting them to floating point; the mock
+wrapper releases held keys and records consent withdrawal on such a denial.
 
 **T031 and partial T036**: A mockable consent request names the run, window and Up/Down/Space controls, warns
 about scored starts and result-screen Space, accepts only
@@ -362,6 +372,48 @@ perception or capture freshness, continuously monitor the game, send real input,
 Unknown frame ages can be stored without substituting a value; they continue to deny driving. Existing standard
 databases are migrated transactionally while preserving decision rows, links, indexes and triggers.
 
+**B1 offline slice (T025, T026, T035-T038, T040; still partial)**: These pieces are tested offline and are not
+connected to the game or to real input.
+- `capture/freshness.py` bounds a frame's age as time since receipt plus a calibrated worst-case capture latency.
+  It reports the age as unverified unless a calibration of at least 30 samples, none above 50 ms, matches the
+  stream scope and has not expired; the CDP swap timestamp is ignored. The 30-sample and 50 ms limits are
+  conservative engineering bounds, not specification values. No live calibration has been run.
+- `perception/running_state.py` reports a running game only while the HUD run time advances (stall window 500 ms,
+  untested live); overlays, partial HUDs, regressions and clock faults reset the evidence. The first observation is
+  never running, so a loop must warm the tracker up before stepping the lifecycle.
+- `control/safety_context.py` assembles the guard's facts and fails closed on a missing HUD, unverified or invalid
+  frame age, non-boolean gates and a hit count that is not an observed integer. Nothing yet observes hits during a
+  run, so `hits_taken` stays caller-supplied.
+- `control/keyboard.py` is a SendInput adapter for Up, Down and Space. It confirms delivery only when the OS
+  accepts every event and has no check of its own, so it may only be used behind the guarded wrappers. It has not
+  been run against the game.
+- `control/watchdog.py` releases held keys if the loop misses a 250 ms deadline (untuned). `GuardedInput` is
+  thread-safe for this, and `OfflineControlSimulation` can use the watchdog: a missed deadline raises
+  `LoopStalledError`, latches a stop and records the consent release.
+- `experiments/finalisation.py` classifies a verified result into an ended, invalid or pending outcome and records
+  it on a running race, or marks the race interrupted. Missing or conflicting evidence is invalid, never guessed.
+  Verified hit endings are stored but never rank.
+Still open before any live input: a live capture-latency calibration, live validation of the running state, a
+perception source for run hits, window-probe validation on the game, and per-run consent with an organiser
+reference. T025, T026, T035-T038 and T040 stay unticked until those are met.
+
+**Live-session harness (supports B5; no task ticked)**: Observe-only tooling that shortens a supervised sitting. It
+sends no input and starts no race.
+- `capture/calibration.py` and `browser/live_checks.py` time a page-change marker through the real CDP screencast and
+  build a `CaptureLatencyCalibration`; any timeout makes it unverified. The marker is a pointer-transparent overlay
+  that needs `--allow-page-overlay`. A calibration is only valid in the process that measured it. It was exercised
+  against a local Edge page the tests own (40 of 40 samples, median about 16 ms), never against the game.
+- `control/window_check.py` pins the foreground Edge window by title text, process and handle, then reports
+  repeated re-verification. `perception/running_check.py` samples the visible HUD, summarises dropouts, run-time
+  regressions and an owner-stated expectation, and records a timeline that can be replayed offline with another
+  stall window.
+- `clock.py` is now the single clock for frame ages, deadlines and stall windows. On Windows Python 3.12
+  `time.monotonic_ns` ticks every 15.6 ms, which the real-browser check showed hides small latencies and can make a
+  frame look no newer than its request.
+- CLI: `check-window`, `check-capture-latency`, `check-running-state` and `replay-running-state` (see the
+  quickstart). None of these closes T011, T017, T018, T025, T026, T035-T038, T040, T041, T046 or T055; the checks
+  have not been run on the game, hit perception is missing and the organiser reference and per-run consent remain.
+
 ## Phase 7: User Story 5 - Learn from recorded runs (P5)
 
 **Goal**: Version driving policies and compare clean-run rate and verified results using reproducible local data.
@@ -380,6 +432,9 @@ attempt IDs or all recorded attempts for one policy and configuration. Every kno
 invalid or unverified runs, contributes to the denominator. A missing or unparseable start leaves the rate
 unknown. With `--save`, the evaluator records a point-in-time snapshot of selected race facts, evaluation and
 rule version and selection mode; `policy-history` lists saved snapshots and the selected policy's ancestry.
+The evaluation command reports whether the selected sample has at least 20 known-start attempts and reaches
+the 50% baseline or 90% final clean-run thresholds; an unknown rate yields unknown checks. These are sample
+arithmetic, not proof of SC-004 or SC-005.
 Older snapshots retain an unknown selection mode. All-recorded mode includes
 unknown starts and does not establish that all actual attempts were recorded. The evaluator does not demonstrate
 learning or establish that the attempts are representative or satisfy SC-005.
@@ -419,6 +474,9 @@ separate fastest full-route finish. The offline `road-feature-evidence` command 
 optional effects with race context, without claiming causation or benefit. It does not establish tactic evidence
 or report leaderboard snapshots or complete policy trends.
 Comparisons reject mixed target distances; matching targets alone do not prove comparable race conditions.
+The offline `compare-sample-improvement` command replays two selected policy snapshots, including different
+configurations, and reports the 10% distance or full-route time arithmetic for clean verified results. It
+reports unavailable evidence as unknown and does not establish SC-006, fitted setups or comparable conditions.
 
 **Partial T051**: Road-feature observations and optional measured effects can be saved and read locally, with
 finite-value validation and same-race validation for linked decisions. The offline `compare-layouts` command reports
@@ -446,6 +504,23 @@ observations to perception or driving.
   they remain open or blocked until their manual/live prerequisites are met.
 - Within each new-code story, write and fail tests before implementation. `[P]` marks distinct files with no
   incomplete mutual dependencies; shared `runner.py`, `repository.py`, `planner.py` and CLI edits are sequential.
+
+## Execution batches for the open tasks
+
+Tasks keep their IDs and checkboxes. Each batch is implemented in one pass per module, writing the failing tests
+and the implementation together, and a task is ticked only when its own acceptance text is met.
+
+| Batch | Tasks | Why merged | Gate |
+|-------|-------|-----------|------|
+| B1 Live-readiness slice | T025, T026, T035, T036, T037, T038, T040 | One chain (frame age, running state, window identity, consent, continuous monitor, key delivery, runner) currently joined only by caller-supplied booleans | Offline mocks only; no real input. Offline modules are done (see "B1 offline slice"); the live checks move to B5 |
+| B2 Perception completion | T022, T023, T027, T028, T029 | `recognizer.py`, `game_state.py` and `validation.py` change together; tests and detectors share fixtures | Independent annotated frames needed for SC-003 claims |
+| B3 Evidence closure | T009, T010, T013, T015, T016, T020, T021, T043 | All edit `runner.py`, `repository.py`, `database.py` and `__main__.py`, which must be sequential | After B1 |
+| B4 Optimisation | T047, T048, T050, T051, T052, T054 | Pure functions over stored road-feature and race evidence; file-disjoint from B1 and B2 | Predictions only after repeatability evidence |
+| B5 Supervised live session | T011, T017, T018, T041, T046, T055 | One owner-present sitting covers every live check instead of six | Owner present, organiser reference, per-run consent. The observe-only harness for the window, latency and running-state checks is built and tested offline plus against a local Edge page (see "Live-session harness"); it has not been run on the game |
+| B6 Polish | T056, T057 | Single documentation and validation pass | After the others |
+
+B2 and B4 may run alongside B1 because they share only `__main__.py`, whose edits stay sequential. B1 is first
+because it removes the blockers to supervised driving.
 
 ## Parallel examples
 

@@ -7,7 +7,9 @@ import pytest
 
 from formula_e_agent import __main__ as cli
 from formula_e_agent.browser.session import AuthenticationRequiredError
-from formula_e_agent.experiments.runner import ExperimentProposal, SetupCombination, record_experiment_proposal
+from formula_e_agent.experiments.runner import (
+    ExperimentProposal, SetupCombination, record_experiment_proposal, record_policy_evaluation,
+)
 from formula_e_agent.persistence.database import open_database
 from formula_e_agent.persistence.repository import (
     CarConfiguration,
@@ -21,6 +23,15 @@ from formula_e_agent.persistence.repository import (
     save_setup_evaluation,
     save_setup_measurement,
 )
+
+
+def test_help_displays_percentage_in_sample_improvement_description(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["--help"])
+
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "compare two saved samples against the 10% arithmetic threshold" in help_text
 
 
 class FakePage:
@@ -740,6 +751,7 @@ def test_evaluate_policy_uses_explicit_attempts_and_reports_unknown_rate(monkeyp
     assert result["evaluation"]["attempt_ids"] == ["attempt"]
     assert result["evaluation"]["unknown_start_attempts"] == 1
     assert result["evaluation"]["clean_run_rate"] is None
+    assert result["sample_targets"] == {"baseline_50_percent": None, "final_90_percent": None}
     assert cli.main(["policy-history", "policy"]) == 0
     assert json.loads(capsys.readouterr().out)["snapshots"] == []
     assert cli.main(["evaluate-policy", "policy", "config", "attempt", "--save"]) == 2
@@ -756,6 +768,7 @@ def test_evaluate_policy_uses_explicit_attempts_and_reports_unknown_rate(monkeyp
     result = json.loads(capsys.readouterr().out)
     assert result["evaluation"]["clean_run_rate"] == 0
     assert result["evaluation"]["started_attempts"] == 1
+    assert result["sample_targets"] == {"baseline_50_percent": False, "final_90_percent": False}
     assert cli.main(["policy-history", "policy"]) == 0
     snapshots = json.loads(capsys.readouterr().out)["snapshots"]
     assert [item["snapshot_id"] for item in snapshots] == [unknown_snapshot_id]
@@ -779,6 +792,10 @@ def test_evaluate_policy_uses_explicit_attempts_and_reports_unknown_rate(monkeyp
     assert comparison["comparison"]["clean_run_rate_delta"] is None
     assert comparison["comparison"]["candidate_selection"] == "explicit"
     assert "overlap" in comparison["warning"]
+    assert cli.main(["compare-sample-improvement", unknown_snapshot_id, snapshot_id]) == 0
+    improvement = json.loads(capsys.readouterr().out)
+    assert improvement["comparison"]["sample_meets_10_percent"] is None
+    assert "SC-006" in improvement["warning"]
     assert cli.main(["compare-policy-snapshots", snapshot_id, "missing"]) == 2
     assert "not found" in capsys.readouterr().err
     assert cli.main(["policy-progress", "policy", "config"]) == 0
@@ -829,6 +846,47 @@ def test_evaluate_policy_can_include_all_recorded_attempts(monkeypatch, capsys, 
     assert "either" in capsys.readouterr().err.lower()
     assert cli.main(["evaluate-policy", "policy", "config"]) == 2
     assert "either" in capsys.readouterr().err.lower()
+
+
+def test_compare_sample_improvement_reports_selected_saved_results_offline(monkeypatch, capsys, tmp_path):
+    database_path = tmp_path / "policy.sqlite3"
+    connection = open_database(database_path)
+    try:
+        save_car_configuration(connection, CarConfiguration(
+            "config", "2026-11-26T00:00:00+00:00", {}, {}, "baseline"
+        ))
+        connection.execute(
+            "INSERT INTO policy_versions (policy_version_id, version, created_at, method) "
+            "VALUES ('policy', 'v1', '2026-11-26T00:00:00+00:00', 'rules')"
+        )
+        for race, distance in (("baseline", 1000), ("candidate", 1100)):
+            connection.execute(
+                """INSERT INTO races (race_id, configuration_id, policy_version_id, target_distance,
+                    distance_completed, duration_seconds, status, end_reason, game_verified, hits_taken,
+                    started_at, ended_at)
+                   VALUES (?, 'config', 'policy', 1480, ?, 100, 'ended', 'charge_empty', 1, 0,
+                           '2026-11-26T00:00:00+00:00', '2026-11-26T00:03:00+00:00')""",
+                (race, distance),
+            )
+        connection.commit()
+        for race in ("baseline", "candidate"):
+            record_policy_evaluation(
+                connection, "policy", "config", (race,), snapshot_id=race,
+                created_at="2026-11-26T01:00:00+00:00",
+            )
+    finally:
+        connection.close()
+    monkeypatch.setattr(cli, "default_database_path", lambda: database_path)
+    monkeypatch.setattr(cli, "sync_playwright", lambda: pytest.fail("No game connection expected"))
+
+    assert cli.main(["compare-sample-improvement", "baseline", "candidate"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["comparison"]["metric"] == "distance"
+    assert result["comparison"]["relative_improvement"] == pytest.approx(0.1)
+    assert result["comparison"]["sample_meets_10_percent"] is True
+    assert "not proof of SC-006" in result["warning"]
+    assert cli.main(["compare-sample-improvement", "baseline", "missing"]) == 2
+    assert "cannot compare sample improvement" in capsys.readouterr().err
 
 
 def test_policy_history_reports_missing_database_or_policy(monkeypatch, capsys, tmp_path):
