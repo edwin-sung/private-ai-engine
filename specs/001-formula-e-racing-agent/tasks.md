@@ -459,10 +459,10 @@ time and full-route finishes by fastest time.
 **Independent test**: Fixed recorded runs establish measured tactic effects, layout-repeatability fallback and
 distance-first ranking while excluding hit, incomplete and unverified results from full-route best time.
 
-- [ ] T047 [P] [US6] Write failing tests for measured drafting/strip tactics, setup-specific lane changes and no-hit priority in `FormulaERacingAgent/tests/unit/test_tactics.py`.
+- [X] T047 [P] [US6] Write failing tests for measured drafting/strip tactics, setup-specific lane changes and no-hit priority in `FormulaERacingAgent/tests/unit/test_tactics.py`.
 - [ ] T048 [P] [US6] Write failing tests for route-layout repeatability and visible-only fallback in `FormulaERacingAgent/tests/unit/test_layout_model.py`.
 - [X] T049 [P] [US6] Write failing tests for clean verified distance/time ranking and fastest full-route finishes in `FormulaERacingAgent/tests/unit/test_result_ranking.py`.
-- [ ] T050 [US6] Implement measurable owner-guided tactics and safe setup-conditioned lane changes in `FormulaERacingAgent/src/formula_e_agent/strategy/tactics.py`; do not treat unmeasured features as beneficial or jump surge strips.
+- [X] T050 [US6] Implement measurable owner-guided tactics and safe setup-conditioned lane changes in `FormulaERacingAgent/src/formula_e_agent/strategy/tactics.py`; do not treat unmeasured features as beneficial or jump surge strips.
 - [ ] T051 [US6] Persist road-feature observations and expose layout predictions only after repeatability is demonstrated in `FormulaERacingAgent/src/formula_e_agent/strategy/layout_model.py` and `FormulaERacingAgent/src/formula_e_agent/persistence/repository.py`.
 - [ ] T052 [US6] Combine avoid-first decisions, measured drafting/strip tactics and confirmed layout predictions in `FormulaERacingAgent/src/formula_e_agent/strategy/planner.py`.
 - [X] T053 [US6] Compare clean verified policy/configuration results by distance then time, keeping the fastest verified full-route result separately, in `FormulaERacingAgent/src/formula_e_agent/experiments/runner.py`.
@@ -484,6 +484,23 @@ unique kind/lane/distance matches, ambiguous or unmatched records and unknown la
 tolerance. Missing observations do not establish feature absence, and equal race targets do not establish
 comparable conditions. This does not establish causation or repeatability, produce predictions or connect
 observations to perception or driving.
+
+**T047/T050**: `plan_tactic` takes the no-hit planner's decision and leaves any avoidance move untouched; only on a
+hold does it choose between riding a confirmed trail, waiting in the next strip's lane and leaving the trail late for
+the strip. Every tactic is off until switched on, a jump is proposed only as a caller-supplied, setup-specific
+lane-change style and never with the strip in the car's lane, and each decision is labelled so its effect can be
+measured. The owner's late-lead timing comes from caller-supplied samples, ignored below a minimum sample count. The
+module is called only by `plan_drive` in the planner (partial T052) and is not connected to the driver, the owner's
+vault is not modelled because what triggers it is unresolved (his runs show when the popup appears, not why), and no
+tactic benefit is established (FR-011).
+
+**Partial T052**: `plan_drive` in the planner runs the no-hit planner first and returns any avoidance or stop
+unchanged; only on a hold does it pass the caller-supplied tactic facts and settings to `plan_tactic` and return its
+labelled decision. Without that context the result is the no-hit decision, and every tactic is off until switched on.
+It is pure and offline. Layout predictions are not connected: none exist yet (T048 and T051 are open), route-layout
+repeatability is not established, and a supplied prediction is rejected, so planning uses visible facts only. The
+driver is not connected: nothing yet builds strip and trail facts from perception, and `OfflineDrivingLifecycle` still
+calls the no-hit planner alone. No tactic benefit is established (FR-011).
 
 ## Phase 9: Polish and validation
 

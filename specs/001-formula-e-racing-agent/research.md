@@ -186,6 +186,20 @@
      owner. For each aerodynamics option (Balanced, Low drag, Tow), compare jump-assisted and tow-assisted lane
      changes, and keep the better one. Never jump over a strip: the game counts it as a miss and breaks the
      chain.
+- **Measured from the owner's three finishing runs (30 Nov 2026)**: keys, strip episodes and timings are in
+  `evidence/owner-finish-runs-2026-11-30/`. At 420 km/h and over, the owner left a trail for a strip about 0.38 s
+  before the strip's centre (median of 11, with 7 earlier exits at 1.4-2.8 s) and an open lane about 0.83 s before
+  (median of 28), and pressed jump about when the centre passed (median 0.03 s after, for the 22 of 33 jump keys
+  within 0.5 s of it). 14 of 77 taken strips had a VAULTED popup from 0.2 s before to 3.0 s after the crossing
+  (median 1.34 s); the 28 popups in 181 jumps and what was beside the car at each are in that folder, and what
+  triggers them is not established. Three runs by one driver, timed to 1/16 s: use them as starting values and
+  measure each (FR-011), not as proof that they help.
+- **Advisor test runs (2 Dec 2026)**: the harness advisor finished 29 of 87 runs (best 134.95 s against the owner's
+  134.63 s). In its 40-run loop finishing followed the hits (9 of 9 runs without a hit finished, 7 of 12 with one,
+  2 of 19 with two or more), and 19 of the 56 hits fell between boarding the Calais ferry and leaving Dover. Opt-in
+  changes tried later (a trail margin, a ground-long rule, a jump-lead margin that was rolled back) were not shown to
+  beat the plain advisor. The numbers, the causes that are only hypotheses and the changes made are in
+  `evidence/harness-test-runs-2026-12-02/README.md`.
 - **Rationale**: Drivers whose current cars show 66-72 % have recorded 1,475-1,477 km, compared with the owner's
   1,206 km (see Leaderboard benchmarks). This motivates testing driving and free setup first, but does not prove
   which development or setup produced those runs. The recorded hit, missed-strip rule and tow description
@@ -196,7 +210,11 @@
   text (see Game facts).
 - **Layout check (early, from recorded runs)**: compare strip, car and hazard positions by route distance across
   runs. If they repeat, store a route layout map and plan from it; otherwise plan from what is visible (about
-  1.9 s ahead) plus the LANE hints.
+  1.9 s ahead) plus the LANE hints. Result (2 Dec 2026, six harness runs, 15 pairs): strip positions repeat (238 of
+  775 combinations, 30.7 %, have a strip another run rode within 0.05 km, against about 0.2 % for random positions)
+  but lanes do not (41 of 119 matched pairs, 34.5 %, in the same lane; 33 % by chance). A stored map could give where
+  strips and hazards are, not which lane, so the lane still has to come from what is visible. Details in
+  `evidence/owner-finish-runs-2026-11-30/README.md` ("Layout").
 - **Alternatives considered**: avoidance alone does not explicitly optimise strip collection or slipstream;
   compare it with the proposed tactics rather than assuming its achievable distance. Learning the tactics from
   scratch with RL would require an unestablished training and reset process.
@@ -250,8 +268,8 @@ Sources: the game's Quick start guide, garage screens, HUD, leaderboard and one 
   not as a universal value for other cars or setup combinations.
 - **Mechanics**: surge strips recharge only on the ground and consecutive strips build a chain; jumping a strip
   breaks it. Slipstream needs the car's nose on the blue zone behind a car in the same lane. A jump clears static
-  objects and sometimes cars; a clean jump over a car shows VAULTED and gives a small charge bonus. Downhill
-  sections recover charge. Controls are W or Up, S or Down, and Space (jump; also starts a run).
+  objects and sometimes cars; the owner's vault (a jump beside a car, never over it from behind) shows VAULTED
+  +0.2 %. Downhill sections recover charge. Controls are W or Up, S or Down, and Space (jump; also starts a run).
 - **Recorded run**: 0 to 197 km/h in 5 s, top speed about 370 km/h; run time equals wall-clock time; charge
   drained about 1.4 %/s at speed; strips came about every 3.4 s at +2-3 % each and the chain reached ×15; one
   tyre-stack hit used the spare hit, cost 5 % charge, cut speed from 367 to 270 km/h and reset the chain. The
@@ -339,8 +357,8 @@ Distance bands: 11 runs reached 1,400 km or more, 12 reached 1,300 km or more, 1
   run (verified, saved, counted?), whether it starts a new run immediately, and which key opens the pause panel
   (the game pauses itself when its window is hidden); whether strip, car and hazard layouts repeat by route
   distance across runs; the best measurement trade-off for race results (to be established through verified runs);
-  what the result screen's Execution percentage measures; how VAULTED
-  looks on the track; the meaning of the TWIN REPLAY label; whether sign-in survives a relaunch of the dedicated
+  what the result screen's Execution percentage measures; what triggers VAULTED (the owner's runs show when it
+  appears, not why); the meaning of the TWIN REPLAY label; whether sign-in survives a relaunch of the dedicated
   profile.
 
 ## Risks to validate early

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from formula_e_agent.strategy.tactics import TacticDecision, TacticFacts, TacticSettings
 
 
 @dataclass(frozen=True)
@@ -123,3 +126,43 @@ def plan_avoidance(
     ):
         return PlannerDecision("jump", "avoid the approaching hazard with a confirmed clear jump")
     return PlannerDecision("stop", "no confirmed safe avoidance maneuver")
+
+
+def plan_drive(
+    observation: PlannerObservation,
+    *,
+    horizon_seconds: float,
+    lane_change_seconds: float,
+    jump_response_seconds: float,
+    safety_margin_seconds: float,
+    tactic_facts: TacticFacts | None = None,
+    tactic_settings: TacticSettings | None = None,
+    layout_prediction: object | None = None,
+) -> TacticDecision:
+    """Plan the no-hit decision first; only on a hold may caller-supplied tactics choose the move.
+
+    An avoidance move or stop is returned as it is, labelled "avoid" or "none", and the values in the tactic
+    context are not examined then, so they can never delay or change one. Without a context a hold is returned as
+    it is. With one, plan_tactic decides and its label is kept so the effect can be measured; a tactic acts only
+    when its switch is on, and a label does not show that the tactic helps (FR-011). layout_prediction is reserved
+    for confirmed layout predictions (T051), which do not exist yet: only None is accepted, so planning uses the
+    visible facts alone.
+    """
+    # tactics imports this module, so it is imported only when called
+    from formula_e_agent.strategy import tactics
+
+    if layout_prediction is not None:
+        raise ValueError("Layout predictions are not available until route-layout repeatability is confirmed.")
+    if (tactic_facts is None) != (tactic_settings is None):
+        raise ValueError("Tactic facts and tactic settings must be supplied together.")
+    avoidance = plan_avoidance(
+        observation,
+        horizon_seconds=horizon_seconds,
+        lane_change_seconds=lane_change_seconds,
+        jump_response_seconds=jump_response_seconds,
+        safety_margin_seconds=safety_margin_seconds,
+    )
+    if avoidance.action == "hold" and tactic_facts is not None and tactic_settings is not None:
+        return tactics.plan_tactic(observation, avoidance, tactic_facts, tactic_settings)
+    label = "avoid" if avoidance.action in ("lane_up", "lane_down", "jump") else "none"
+    return tactics.TacticDecision(label, avoidance.action, avoidance.reason)
