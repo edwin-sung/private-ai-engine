@@ -16,9 +16,10 @@ figures come from the video recording. "Numbers without a script" lists them.
 
 ## What the scripts read
 
-Everything comes from the harness repository (`C:\github\llm-evaluation-harness` by default, see "Settings"). It is a
-git repository with one commit in which only `README.md` is tracked; the code and the tests are untracked and `logs\`
-is ignored. The scripts only read it.
+Everything comes from the advisor folder, [RacingAdvisor](../../../../../RacingAdvisor/README.md) at the root of this
+repository by default (see "Settings"). The advisor, its tests and `logs\` were moved there from the harness repository
+`C:\github\llm-evaluation-harness`, which during this analysis was a git repository with one commit in which only
+`README.md` was tracked; the code and the tests were untracked and `logs\` was ignored. The scripts only read it.
 
 - `logs\telemetry\<stem>.json` and `.npz`: HUD readings, key events and requests, and the 256x96 capture with lane and
   scroll at every look. A stem is the UTC start time of a run, for example `20261202T031124Z`; the notes write
@@ -28,13 +29,15 @@ is ignored. The scripts only read it.
 - The advisor: `config.py`, `strategy.py`, `evaluate.py`, `vision_utils.py` and `logs\advisor-learning.csv`. The replay
   scripts run it, `lead_times.py` and `rival_margin.py` use its lane and obstacle reading, and `rival_margin.py` takes
   the design margin of 0.24 s from the default `AdvisorParams()`. The call sites `name@N` in the harness note are line
-  numbers of this `strategy.py`. The results are therefore tied to the harness as it was on 2 Dec 2026.
+  numbers of this `strategy.py`. The results are therefore tied to the harness as it was on 2 Dec 2026; the
+  `strategy.py` in `RacingAdvisor` has changed since, so its line numbers differ.
 - `episodes_run{A,B,C}.csv` in `../../owner-finish-runs-2026-11-30`: the owner's strips, read by `layout_compare.py`
   and so by the two layout scripts.
 
 ## Running
 
-- Interpreter: the harness virtual environment, `C:\github\llm-evaluation-harness\.venv\Scripts\python.exe`.
+- Interpreter: the advisor's virtual environment, `C:\github\private-ai-engine\RacingAdvisor\.venv\Scripts\python.exe`
+  (the harness one, `C:\github\llm-evaluation-harness\.venv`, before the move).
 - Set `PYTHONIOENCODING=utf-8` and `OMP_NUM_THREADS=1`. The first keeps redirected output safe, the second stops numpy
   from spreading over every core.
 - Start a script from any working directory; the command lines below do not depend on it.
@@ -44,7 +47,7 @@ is ignored. The scripts only read it.
   cores from the game.
 
 ```powershell
-$py = 'C:\github\llm-evaluation-harness\.venv\Scripts\python.exe'
+$py = 'C:\github\private-ai-engine\RacingAdvisor\.venv\Scripts\python.exe'
 $ev = 'C:\github\private-ai-engine\specs\001-formula-e-racing-agent\evidence'
 $s  = "$ev\harness-test-runs-2026-12-02\scripts"
 $env:PYTHONIOENCODING = 'utf-8'
@@ -57,11 +60,11 @@ $env:OMP_NUM_THREADS = '1'
 
 | Variable | Default | What it is |
 |---|---|---|
-| `HARNESS_DIR` | `C:\github\llm-evaluation-harness` | Harness repository: logs, telemetry and the advisor |
+| `HARNESS_DIR` | `RacingAdvisor` at the root of this repository | Advisor folder: logs, telemetry and the advisor (the harness repository `C:\github\llm-evaluation-harness` before the move) |
 | `ANALYSIS_CACHE` | `cache` next to the scripts | Lane and obstacle arrays built from the telemetry |
 | `ANALYSIS_OUT` | `out` next to the scripts | Files the scripts generate (the rows JSON files below) |
 
-`analysis_paths.py` reads them once, holds the only absolute default path and puts the harness and this folder on
+`analysis_paths.py` reads them once, holds the only default path and puts the advisor folder and this folder on
 `sys.path`. The folders `cache` and `out` are created when a script first writes to them and are listed in `.gitignore`.
 
 - Caches: `lanes2_<stem>.npz` and `obst_<stem>.npz`, built from the telemetry the first time a script needs them. For
@@ -410,7 +413,7 @@ each of the five replay scripts). The output of the first group is listed above;
 - "All runs on record" (671 rows by outcome and day at the latest check; a live campaign appends rows):
 
   ```powershell
-  $rows = Import-Csv C:\github\llm-evaluation-harness\logs\evaluation.csv
+  $rows = Import-Csv C:\github\private-ai-engine\RacingAdvisor\logs\evaluation.csv
   $rows | Group-Object outcome
   $rows | Group-Object { $_.timestamp.Substring(0,10) }
   ```

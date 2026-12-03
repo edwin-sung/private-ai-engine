@@ -167,7 +167,8 @@ Passes within 0.5 s of the key had a popup 1 time in 12, later ones 5 times in 6
 
 ## Comparison with the harness advisor (2 Dec 2026)
 
-The advisor in `C:\github\llm-evaluation-harness` plays the live test runs, not the controller in this repository.
+The advisor in `C:\github\llm-evaluation-harness`, since moved to [RacingAdvisor](../../../../RacingAdvisor/README.md),
+plays the live test runs, not the controller in this repository.
 Its results (29 finishes in 87 runs on 2 Dec; best 134.95 s against the owner's best of 134.63 s, shown on the
 leaderboard about 1,540 s into this recording), the hits that decide them and the changes made are in
 [harness-test-runs-2026-12-02](../harness-test-runs-2026-12-02/README.md). This section keeps what depends on the

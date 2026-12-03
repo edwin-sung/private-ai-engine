@@ -6,34 +6,38 @@ keys before each hit, the jumps after strips and the rejected tracker change.
 
 They were written for that analysis. They are not part of the product code and have no tests beyond the reproduction
 checks listed below. Eight were copied from the Copilot session in which the analysis was done, changed only in how
-they find folders (`analysis_paths.py`); `finish_gap.py` and `wall_offset.py` were written while the note was checked.
+they find folders (`analysis_paths.py`); `finish_gap.py` and `wall_offset.py` were written while the note was checked,
+and `batch_diff.py` and `decide_trace.py` while the fixes for A and B were worked out.
 
 ## What the scripts read
 
-Everything comes from the harness repository (`C:\github\llm-evaluation-harness` by default, see "Settings"). The
-scripts only read it.
+Everything comes from the advisor folder, [RacingAdvisor](../../../../../RacingAdvisor/README.md) at the root of this
+repository by default (see "Settings"), where the advisor and its logs were moved from the harness repository
+`C:\github\llm-evaluation-harness`. The scripts only read it.
 
 - `logs\telemetry\<stem>.json` and `.npz`: HUD readings, key events and notes, and the 256x96 capture with lane and
   scroll at every look. A stem is the UTC start time of a run, for example `20261203T054913Z`; the note writes
   `054913Z`. Scripts take a stem prefix, so `20261203T06` means every run started from 06:00 to 06:59 UTC. The
-  telemetry is not tracked in git (the harness `.gitignore` ignores `logs\*`), so it has to be on the disk.
+  telemetry is not tracked in git (the advisor's `.gitignore` ignores `logs\*`), so it has to be on the disk.
 - The advisor: `config.py`, `strategy.py`, `evaluate.py`, `vision_utils.py` and `logs\advisor-learning.csv`. The replay
   scripts run it, so their results, and the call sites `name@N` they print, are tied to the harness `strategy.py` of
-  commit `58dfff1`.
+  commit `58dfff1` (`batch_diff.py` and `decide_trace.py`: of commit `d4f4e51`). The `strategy.py` in `RacingAdvisor`
+  has changed since, so its call sites differ.
 - `lead_times.py` in [../../harness-test-runs-2026-12-02/scripts](../../harness-test-runs-2026-12-02/scripts/README.md):
   the replay scripts and `render_frames.py` import `live_canvas_height` from it. The two evidence folders must stay
   side by side.
 
 ## Running
 
-- Interpreter: the harness virtual environment, `C:\github\llm-evaluation-harness\.venv\Scripts\python.exe`.
+- Interpreter: the advisor's virtual environment, `C:\github\private-ai-engine\RacingAdvisor\.venv\Scripts\python.exe`
+  (the harness one, `C:\github\llm-evaluation-harness\.venv`, before the move).
 - Set `PYTHONIOENCODING=utf-8` and `OMP_NUM_THREADS=1`.
 - Start a script from any working directory.
 - Run them at low priority and one at a time, and never while a live batch is playing: the replays take a core from the
   game.
 
 ```powershell
-$py = 'C:\github\llm-evaluation-harness\.venv\Scripts\python.exe'
+$py = 'C:\github\private-ai-engine\RacingAdvisor\.venv\Scripts\python.exe'
 $s  = 'C:\github\private-ai-engine\specs\001-formula-e-racing-agent\evidence\harness-test-runs-2026-12-03\scripts'
 $env:PYTHONIOENCODING = 'utf-8'
 $env:OMP_NUM_THREADS = '1'
@@ -45,7 +49,7 @@ $env:OMP_NUM_THREADS = '1'
 
 | Variable | Default | What it is |
 |---|---|---|
-| `HARNESS_DIR` | `C:\github\llm-evaluation-harness` | Harness repository: logs, telemetry and the advisor |
+| `HARNESS_DIR` | `RacingAdvisor` at the root of this repository | Advisor folder: logs, telemetry and the advisor (the harness repository `C:\github\llm-evaluation-harness` before the move) |
 | `ANALYSIS_CACHE`, `ANALYSIS_OUT` | `cache`, `out` next to the scripts | Defined by `analysis_paths.py` as in the 2 Dec folder; no script here writes to them |
 | `LANE_OPTS` | unset | `hit_keys.py`, `hit_view.py`: any value adds the lane options of the two batches |
 | `OPENING` | unset | `hit_keys.py`, `hit_view.py`, `opening_replay.py`: adds `--opening-vault-s` with this value (14 for the opening batch) |
@@ -53,7 +57,7 @@ $env:OMP_NUM_THREADS = '1'
 | `COMPACT` | unset | `opening_replay.py`: print only the looks with a key, a recorded key, a rival beside the car or a traced call |
 | `FROM_T` | 0 | `opening_replay.py`: skip looks before this wall time (only without `COMPACT`) |
 
-`analysis_paths.py` holds the only absolute default path and puts the harness, this folder and the 2 Dec scripts folder
+`analysis_paths.py` holds the only default path and puts the advisor folder, this folder and the 2 Dec scripts folder
 on `sys.path`.
 
 The replays use the options of the live batches written into the scripts, not read from the runs: `ground_long_px` 34,
@@ -77,6 +81,8 @@ The replays use the options of the live batches written into the scripts, not re
 | `opening_replay.py` | Opening look by look: rivals and cones tracked, strips, key, side-vault checks | The opening vault: why and replay | ~2 s |
 | `strip_jump_stats.py` | Every `_jump_after_strip` jump matched to a key, with lead and hits after | Late jumps after strips: 598, 8 | minutes |
 | `tracker_sim2.py` | Lane tracker with and without fix (a), compared with the settled lane | Fix (a), rejected: 27,709 looks, 10, 4 | minutes |
+| `batch_diff.py` | Each run replayed with the batch options and with extra options side by side: the looks where the key or its delay differ, and a count by note | Fixes for A and B: 306 decisions change | ~2 s a run |
+| `decide_trace.py` | One run look by look in a wall-time window: key, lead times, obstacle lengths, trails and strips per lane, and what the main helpers of `_decide` returned; `force=T:L` puts the car in lane L from wall time T on | Fixes for A and B: refined causes, hop and squeeze times | ~2 s |
 | `analysis_paths.py` | Folders and `sys.path` | - | - |
 
 ## Commands
@@ -115,6 +121,10 @@ Remove-Item Env:COMPACT
 # Jumps after strips and the tracker change (minutes each)
 & $py "$s\strip_jump_stats.py" 20261203T04 20261203T050 20261203T051 20261202T18 20261202T19
 & $py "$s\tracker_sim2.py" 20261202T18 20261202T19 20261203T04 20261203T050 20261203T051
+
+# The fixes for A and B: decisions that change over the opening batch, and the hop exit of 060403Z
+& $py "$s\batch_diff.py" 20261203T054,20261203T055,20261203T06 strip_jump_commit_s=0.3
+& $py "$s\decide_trace.py" 20261203T060403Z 59.3 59.6 cornered_exit=True
 ```
 
 `render_frames.py` takes `<stem> <first look> <last look> <out.png> [scale]`; a look's index is its position in the
@@ -135,6 +145,14 @@ Run on 3 Dec 2026 against the harness at commit `58dfff1`:
   'jumps_early_settled': 6, 'differs_WRONG': 4, 'jumps_early_WRONG': 4}`. A first run at 05:15 UTC on 3 Dec, while the
   lookback batch was still playing, printed the same ten jumps with `'looks': 25806`.
 
+Run on 3 Dec 2026 at 12:27 UTC against `RacingAdvisor` at commit `b3af4e2`, after the move:
+
+- `batch_diff.py` with the opening batch and `strip_jump_commit_s=0.3`: 392 changed looks in 43 s, ending
+  `{'commit': 291, 'other': 83, 'trail cone jump': 15, ...}`; the commits and the trail cone jumps (291 + 15) add up
+  to the 306 decisions of the note.
+- `decide_trace.py 20261203T060403Z 59.3 59.6 cornered_exit=True`: `59.46 lane=2 UP` with the note `hop exit` and
+  `_hop_exit->1`.
+
 ## Known differences and limits
 
 - A replay follows the recorded captures, so it drifts from the live run after a key the advisor would not send now or
@@ -153,7 +171,7 @@ Run on 3 Dec 2026 against the harness at commit `58dfff1`:
   `logs\driving-metrics.csv` (`timestamp` is the end of the run):
 
   ```powershell
-  Import-Csv C:\github\llm-evaluation-harness\logs\driving-metrics.csv |
+  Import-Csv C:\github\private-ai-engine\RacingAdvisor\logs\driving-metrics.csv |
     Where-Object { $_.timestamp -ge '2026-12-03T05:49' -and $_.timestamp -lt '2026-12-03T06:30' } |
     Select-Object timestamp, outcome, distance_km, strip_pickups, strips_passed, drafting_s, vaults, side_vaults
   ```

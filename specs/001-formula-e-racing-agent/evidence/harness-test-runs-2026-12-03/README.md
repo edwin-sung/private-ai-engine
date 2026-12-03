@@ -8,6 +8,7 @@ used here (`--manual-vault` with the landing lookback, `--opening-vault-s`, the 
 harness branch `4879076-copilot-model-recommendation` in commit `58dfff1`, and each one is described in the
 harness `README.md`. The runs of 2 Dec are in [harness-test-runs-2026-12-02](../harness-test-runs-2026-12-02/README.md),
 and the owner's runs, key timings and vaults in [owner-finish-runs-2026-11-30](../owner-finish-runs-2026-11-30/README.md).
+The advisor and its logs have since moved to [RacingAdvisor](../../../../RacingAdvisor/README.md) in this repository.
 
 ## In short
 

@@ -2,10 +2,11 @@
 
 Live runs of the game played by the advisor in `C:\github\llm-evaluation-harness`, a separate git repository in which
 only `README.md` is tracked (the code, tests and logs are untracked, and nothing from this work is committed), not by
-the controller in this repository. The owner asked for the runs to go on to the end instead of closing the window
-before the game registers the result. The setup Endurance, Low drag, Agile was checked before every batch of runs. The
-owner's three finishing runs, the key timings learnt from them, the vaults and the comparison with the advisor are in
-[owner-finish-runs-2026-11-30](../owner-finish-runs-2026-11-30/README.md).
+the controller in this repository. The advisor has since moved, with its code, tests and logs, to
+[RacingAdvisor](../../../../RacingAdvisor/README.md) in this repository. The owner asked for the runs to go on to the
+end instead of closing the window before the game registers the result. The setup Endurance, Low drag, Agile was
+checked before every batch of runs. The owner's three finishing runs, the key timings learnt from them, the vaults and
+the comparison with the advisor are in [owner-finish-runs-2026-11-30](../owner-finish-runs-2026-11-30/README.md).
 
 ## In short
 
@@ -447,7 +448,8 @@ Counts are for all 87 runs of 2 Dec.
 ## Changes made
 
 The advisor's driving defaults are unchanged. Every new option is opt-in except the 133 s hard stop, which is on by
-default as the owner asked (`--hard-stop-s 0` turns it off). Harness files are in `C:\github\llm-evaluation-harness`.
+default as the owner asked (`--hard-stop-s 0` turns it off). Harness files are in `C:\github\llm-evaluation-harness`
+(now in [RacingAdvisor](../../../../RacingAdvisor/README.md) in this repository).
 
 - `strategy.py`: `AdvisorParams.trail_late_switch_s` (default `None`) replaces `strip_late_switch_s` for the
   `prefer` departure, and `trail_rival_margin_s` (default `None`) replaces `rival_exit_margin_s` for `latest` (trail)
