@@ -200,6 +200,14 @@
   changes tried later (a trail margin, a ground-long rule, a jump-lead margin that was rolled back) were not shown to
   beat the plain advisor. The numbers, the causes that are only hypotheses and the changes made are in
   `evidence/harness-test-runs-2026-12-02/README.md`.
+- **Advisor test runs with hand vaults (3 Dec 2026)**: two batches of 20, the owner pressing the vault keys in the air
+  during the advisor's jumps, each run closed at its first hit or at 134 s. With an opt-in opening vault (stay in the
+  lane and jump a cone beside the first rivals instead of dodging it, up to 14 s) 6 of 20 runs reached 134 s with no
+  hit, against 2 of 20 without it, and none hit within 14 s, against 10 within 8 s. They were not faster: 1,479 km at
+  132.62-133.02 s, which on the 2 Dec finishes means about 134.8-135.4 s at the line, against the owner's 134.63 s.
+  Hand keys pressed on the ground caused about half of the hits without the opening vault; the 14 hits with it have
+  six causes in the advisor's own keys, its lane reading or a page stall, with fixes proposed for four of them. Details
+  and scripts in `evidence/harness-test-runs-2026-12-03/README.md`.
 - **Rationale**: Drivers whose current cars show 66-72 % have recorded 1,475-1,477 km, compared with the owner's
   1,206 km (see Leaderboard benchmarks). This motivates testing driving and free setup first, but does not prove
   which development or setup produced those runs. The recorded hit, missed-strip rule and tow description
