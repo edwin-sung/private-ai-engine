@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+models/*
+!models/racing_ppo_final.zip
+logs/*
+!logs/advisor-learning.csv
+!logs/advisor-parameters.csv
+!logs/driving-metrics.csv
+!logs/evaluation.csv
+tmp/

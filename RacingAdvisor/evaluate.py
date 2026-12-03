@@ -1,0 +1,685 @@
+"""Watch a trained model or the rule-based strategy advisor drive enabled prototype runs and log the results."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+import time
+from dataclasses import asdict, replace
+from datetime import datetime, timezone
+from pathlib import Path
+
+from playwright.sync_api import Error as PlaywrightError
+
+import config
+from browser_env import LIVE_RUN_NOTICE, BrowserRacingEnv
+from strategy import AdvisorParams, DrivingMetrics, StrategyAdvisor, adapt_advisor_params, bound_advisor_params
+from telemetry import RunRecorder
+
+ALGORITHMS = ("ppo", "dqn")
+LOG_FIELDS = ("timestamp", "automated", "model", "run", "outcome", "distance_km", "run_time_s", "reward")
+METRIC_FIELDS = ("timestamp", "model", "run", "outcome", "distance_km", *DrivingMetrics().summary())
+ADVISOR_METRICS = (
+    "hits",
+    "strip_pickups",
+    "strips_passed",
+    "strip_capture_pct",
+    "max_chain",
+    "charge_gained_pct",
+    "drafting_s",
+    "strip_exits",
+    "trail_early_exits",
+    "mission_score",
+)
+ADVISOR_PARAMS = (
+    "strip_value",
+    "strip_reach_s",
+    "strip_switch_hold_s",
+    "strip_late_switch_s",
+    "early_trail_value",
+    "trail_min_s",
+    "trail_exit_s",
+)
+ADVISOR_FIELDS = ("timestamp", "run", "distance_km", *ADVISOR_METRICS, *ADVISOR_PARAMS)
+ADAPTIVE_FIELDS = ("timestamp", "run", "distance_km", *ADVISOR_METRICS, "params_json", "next_params_json")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path, nargs="?", help="Saved model .zip file (not needed for --policy heuristic).")
+    parser.add_argument(
+        "--policy",
+        choices=("model", "heuristic"),
+        default="model",
+        help="'heuristic' drives with the rule-based strategy advisor from strategy.py instead of a model.",
+    )
+    parser.add_argument(
+        "--allow-live-runs",
+        action="store_true",
+        help="Start runs against the game prototype. Run count is capped by --runs.",
+    )
+    parser.add_argument("--runs", type=int, default=1, help="Number of live runs to start.")
+    parser.add_argument("--algo", choices=ALGORITHMS, default=config.DEFAULT_ALGORITHM)
+    parser.add_argument("--headless", action="store_true", help="Hide the browser window.")
+    parser.add_argument("--stochastic", action="store_true", help="Sample actions instead of using the best action.")
+    parser.add_argument(
+        "--stop-before-end",
+        action="store_true",
+        help=(
+            "Close the browser just before a run would end (no spare hits left, charge almost gone, or near the "
+            "finish) so the game never shows a result for it."
+        ),
+    )
+    parser.add_argument(
+        "--stop-on-hit",
+        action="store_true",
+        help="Close the browser at a run's first hit and go on to the next run (logged as outcome 'hit').",
+    )
+    parser.add_argument(
+        "--stop-on-missed-strip",
+        action="store_true",
+        help="Close the browser as soon as a strip is missed (the strip chain resets) and go on to the next run.",
+    )
+    parser.add_argument(
+        "--stop-on-strip-warning",
+        action="store_true",
+        help=(
+            "Close the browser as soon as the game shows an amber strip warning over the car (\"+2%% - clipped it\", "
+            "\"MISSED STRIP / CHAIN LOST\", \"AIRBORNE / CHAIN LOST\") and go on to the next run (logged as outcome "
+            "'strip-warning'). The text is read from the track canvas pixels; a hit's own amber label does not count."
+        ),
+    )
+    parser.add_argument(
+        "--hard-stop-s",
+        type=float,
+        default=config.HARD_STOP_RUN_TIME_S,
+        help=(
+            "Close the browser the moment a run's HUD timer reaches this many seconds without the run having "
+            "finished or ended, so the game cannot register a slower result (logged as outcome 'hard-stop', and on "
+            f"to the next run). 0 turns it off. Default {config.HARD_STOP_RUN_TIME_S:g}."
+        ),
+    )
+    parser.add_argument(
+        "--stop-before-standstill-s",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help=(
+            "Close the browser this long before a run whose charge is gone would coast to a standstill, judged by "
+            "how fast its HUD speed is falling, so the game never ends it (logged as outcome 'standstill-stop'), "
+            "and start the next run in a fresh browser (try 0.5). 0 (the default) turns it off."
+        ),
+    )
+    parser.add_argument(
+        "--keep-open-on-finish",
+        action="store_true",
+        help=(
+            "After a finished run, start no more runs and leave the browser open on the game's result until the "
+            "window is closed by hand."
+        ),
+    )
+    parser.add_argument(
+        "--result-dwell-s",
+        type=float,
+        default=0.0,
+        help=(
+            "After a run the game ended or finished, keep the page open this many seconds so the result panel stays "
+            "visible, then print its text. 0 (the default) reloads for the next run straight away."
+        ),
+    )
+    parser.add_argument(
+        "--telemetry",
+        action="store_true",
+        help=f"Save per-step captures, HUD readings and request paths for each run under {config.TELEMETRY_DIR}.",
+    )
+    parser.add_argument("--log", type=Path, default=config.LOG_DIR / "evaluation.csv")
+    parser.add_argument("--metrics-log", type=Path, default=config.LOG_DIR / "driving-metrics.csv")
+    parser.add_argument(
+        "--adaptive-heuristic",
+        action="store_true",
+        help="Adjust bounded strip/trail priorities after every heuristic run and persist them for the next batch.",
+    )
+    parser.add_argument(
+        "--tuned-heuristic",
+        action="store_true",
+        help="Drive with the priorities saved by the last adaptive run, without adjusting them (for runs cut short).",
+    )
+    parser.add_argument(
+        "--trail-late-switch-s",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Heuristic only: when leaving a rival's trail for a strip, line the car up this long before the strip's "
+            "front instead of strip_late_switch_s; negative lines it up after the front, down to -0.1. It moves the "
+            "switch only where the rival car does not already set its time (see --trail-rival-margin-s)."
+        ),
+    )
+    parser.add_argument(
+        "--trail-rival-margin-s",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Heuristic only: when leaving a rival's trail for a strip, be out of its lane this long before the rival "
+            "car reaches the car, instead of rival_exit_margin_s (0.15); 0 to 0.15. The default sends the key about "
+            "0.27 s before the rival arrives; the owner's finishing runs left about 0.13-0.19 s later (try 0.05)."
+        ),
+    )
+    parser.add_argument(
+        "--ground-long-px",
+        type=float,
+        default=None,
+        metavar="PIXELS",
+        help=(
+            "Heuristic only: when nothing clears an obstacle at least this long (30 to 60 px), stay on the ground "
+            "instead of jumping as it arrives. Rival cars are 26-29 px; the ferry boat at Calais is 37-38 px, and "
+            "jumps over it came down on the crate behind it (try 34)."
+        ),
+    )
+    parser.add_argument(
+        "--vault-strip-margin-s",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Heuristic only: vault a rival car with a strip in sight as long as none is in the way of the vault "
+            "(0 to 0.5), where it otherwise needs no strip in sight, which saved runs show almost never holds. A "
+            "strip is in the way if, in any lane, it is still beside the car when the jump key reaches the game or "
+            "reaches the car before this many seconds after the landing (try 0.1). Replaying 40 saved runs found no "
+            "extra vault at any margin: every chance had a strip in the car's own lane about to reach it."
+        ),
+    )
+    parser.add_argument(
+        "--side-vault-s",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Heuristic only: with nothing else to do, jump without a lane key so that a rival car passing in a "
+            "neighbouring lane stops overlapping the car this long after the landing (-0.05 to 0.2; try 0.06), as "
+            "the owner's VAULTED +0.2%% popups came, and time cone jumps the same way where the cone still clears "
+            "with 0.03 s to spare. Only with the car's own lane clear or its first cone cleared, no strip in it "
+            "jumped over, and the strip being lined up for still in reach after the landing. Logged as 'side vault' "
+            "events."
+        ),
+    )
+    parser.add_argument(
+        "--opening-vault-s",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Heuristic only, with --side-vault-s: until the HUD run time passes this (0 to 30; try 14, past the "
+            "owner's first two vaults), stay in the lane and jump a cone the car would otherwise dodge if the jump "
+            "can be timed for a rival car passing beside it, landing clear with no strip jumped over. Logged as "
+            "'opening vault' hold and 'side vault ... opening' events."
+        ),
+    )
+    parser.add_argument(
+        "--trail-join-hold-s",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Heuristic only: join a rival's trail in a neighbouring lane as soon as this long after the last lane "
+            "change (0.3 to min_hold_s, 1.5), even back the way the car came, instead of after 1.5 s and 2.0 s for a "
+            "reversal (try 0.6)."
+        ),
+    )
+    parser.add_argument(
+        "--manual-vault",
+        action="store_true",
+        help=(
+            "Heuristic only: a player at the keyboard makes the vaults, sending the lane keys in the air by hand "
+            "(into the lane of a rival car beside the car and back) during the advisor's jumps. The advisor sends no "
+            "vault keys of its own (it still steers onto strips from the air), and reads where the car landed off the "
+            "camera within two looks of the landing. With --side-vault-s, it also times jumps for rival cars passing "
+            "beside the car where that is safe."
+        ),
+    )
+    parser.add_argument(
+        "--ahead-cone-cost",
+        type=float,
+        default=None,
+        metavar="SCORE",
+        help=(
+            "Heuristic only: count every cone in sight ahead in a lane against it by this much (0 to 1.5; try 0.5), "
+            "so a dodge picks the lane with fewer cones down the line, a trail is joined where fewest come, and with "
+            "nothing else to do the car moves to a free neighbour lane with fewer of them."
+        ),
+    )
+    parser.add_argument(
+        "--trail-reach-lanes",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help=(
+            "Heuristic only: how many lane changes away a rival's trail is still drafted (default 1). At 2, the car "
+            "steps into a free middle lane toward a trail in the far edge lane, and on the way to a strip drafts a "
+            "trail two lane changes from it, crossing both lanes as late as still lines it up for the strip."
+        ),
+    )
+    parser.add_argument(
+        "--trail-cone-jump",
+        action="store_true",
+        help=(
+            "Heuristic only: drafting a rival's trail with a strip coming in another lane, jump a cone in the trail at "
+            "the last safe moment and stay in it, rather than leave for the strip's lane before the cone, when a late "
+            "switch from the landing still lines the car up for the strip in full."
+        ),
+    )
+    parser.add_argument(
+        "--strip-jump-commit-s",
+        type=float,
+        default=None,
+        help=(
+            "Heuristic only: send a timed jump (off a strip, over a cone in a trail, after a hop or a landing) from "
+            "this look when its key is due less than this many seconds after the earliest one, rather than waiting "
+            "for a later look that a game hitch can make late (0-0.5; 0.3 suggested)."
+        ),
+    )
+    parser.add_argument(
+        "--cornered-exit",
+        action="store_true",
+        help=(
+            "Heuristic only: cornered behind a rival car with no free lane beside it and no strip plan leaving it a "
+            "safe margin, hop into a neighbouring lane ahead of a cone there at the last look that still can and "
+            "jump the cone at least sequence-gap after the lane key; a squeeze into a lane to jump what comes there "
+            "does too."
+        ),
+    )
+    parser.add_argument(
+        "--page-diagnostics",
+        action="store_true",
+        help=(
+            "Save browser timing entries (long tasks, resource timings without query strings, frame gaps over "
+            "100 ms) with the telemetry, to see what the page was doing during the stalls near 59.5 and 119.5 s. "
+            "Needs --telemetry. It reads no game state and sends nothing."
+        ),
+    )
+    return parser.parse_args()
+
+
+def append_log(path: Path, row: dict[str, object], fields: tuple[str, ...] = LOG_FIELDS) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as file:
+            reader = csv.DictReader(file)
+            header = tuple(reader.fieldnames or ())
+            old_rows = list(reader) if header != fields else None
+        if old_rows is not None:
+            # The columns changed: rewrite the log under the new header, leaving new columns blank in old rows.
+            with path.open("w", newline="", encoding="utf-8") as file:
+                writer = csv.DictWriter(file, fieldnames=fields, restval="", extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(old_rows)
+    write_header = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+def result_panel_text(env: BrowserRacingEnv) -> str | None:
+    """The result panel's text as the page shows it now, or None when the page cannot be read."""
+    try:
+        return env.observe()[0].result_text
+    except (PlaywrightError, RuntimeError):
+        return None
+
+
+def load_advisor_params(path: Path, adaptive: bool) -> AdvisorParams:
+    """The defaults, with the tuned values (ADVISOR_PARAMS) of the last adaptive run restored within bounds."""
+    defaults = AdvisorParams()
+    if not adaptive or not path.exists():
+        return defaults
+    with path.open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    last = rows[-1].get("next_params_json", "") if rows else ""
+    if not last:
+        return defaults
+    values = json.loads(last)
+    # Strip timings tuned before the strip planner (saved along with strip_jump_point) meant something else.
+    stale = ("strip_switch_hold_s", "strip_late_switch_s") if "strip_jump_point" in values else ()
+    tuned = {name: values[name] for name in ADVISOR_PARAMS if name in values and name not in stale}
+    # Saved tuning from before the strips-first objective must not undercut its priorities.
+    for name in ("strip_value", "strip_reach_s", "early_trail_value"):
+        tuned[name] = max(tuned.get(name, getattr(defaults, name)), getattr(defaults, name))
+    for name in ("trail_min_s", "trail_exit_s"):
+        tuned[name] = min(tuned.get(name, getattr(defaults, name)), getattr(defaults, name))
+    return bound_advisor_params(replace(defaults, **tuned))
+
+
+def with_trail_timing(
+    params: AdvisorParams, trail_late_switch_s: float | None, trail_rival_margin_s: float | None = None
+) -> AdvisorParams:
+    """`params` with the timing of the switch out of a rival's trail set where given, within bounds."""
+    if trail_late_switch_s is None and trail_rival_margin_s is None:
+        return params
+    updates = {}
+    if trail_late_switch_s is not None:
+        updates["trail_late_switch_s"] = trail_late_switch_s
+    if trail_rival_margin_s is not None:
+        updates["trail_rival_margin_s"] = trail_rival_margin_s
+    return bound_advisor_params(replace(params, **updates))
+
+
+def with_jump_timing(params: AdvisorParams, ground_long_px: float | None) -> AdvisorParams:
+    """`params` with the last-resort jump changed where given, within bounds."""
+    if ground_long_px is None:
+        return params
+    return bound_advisor_params(replace(params, ground_long_px=ground_long_px))
+
+
+def with_vault_strips(params: AdvisorParams, vault_strip_margin_s: float | None) -> AdvisorParams:
+    """`params` with the strip rule for vaulting changed where given, within bounds."""
+    if vault_strip_margin_s is None:
+        return params
+    return bound_advisor_params(replace(params, vault_strip_margin_s=vault_strip_margin_s))
+
+
+def with_side_options(
+    params: AdvisorParams,
+    side_vault_s: float | None,
+    trail_join_hold_s: float | None,
+    manual_vault: bool = False,
+    opening_vault_s: float | None = None,
+) -> AdvisorParams:
+    """`params` with side vaults, the trail-join hold, manual vaults and opening vaults set where given, within
+    bounds."""
+    updates: dict[str, object] = {}
+    if side_vault_s is not None:
+        updates["side_vault_s"] = side_vault_s
+    if trail_join_hold_s is not None:
+        updates["trail_join_hold_s"] = trail_join_hold_s
+    if manual_vault:
+        updates["manual_vault"] = True
+    if opening_vault_s is not None:
+        updates["opening_vault_s"] = opening_vault_s
+    return bound_advisor_params(replace(params, **updates)) if updates else params
+
+
+def with_lane_options(
+    params: AdvisorParams, ahead_cone_cost: float | None, trail_reach_lanes: int | None, trail_cone_jump: bool = False
+) -> AdvisorParams:
+    """`params` with the cost of cones ahead, the reach of trail drafting and cone jumps in a trail set where given,
+    within bounds."""
+    updates: dict[str, object] = {}
+    if ahead_cone_cost is not None:
+        updates["ahead_cone_cost"] = ahead_cone_cost
+    if trail_reach_lanes is not None:
+        updates["trail_reach_lanes"] = trail_reach_lanes
+    if trail_cone_jump:
+        updates["trail_cone_jump"] = True
+    return bound_advisor_params(replace(params, **updates)) if updates else params
+
+
+def with_escape_options(
+    params: AdvisorParams, strip_jump_commit_s: float | None, cornered_exit: bool = False
+) -> AdvisorParams:
+    """`params` with committed timed jumps and the cornered exit set where given, within bounds."""
+    updates: dict[str, object] = {}
+    if strip_jump_commit_s is not None:
+        updates["strip_jump_commit_s"] = strip_jump_commit_s
+    if cornered_exit:
+        updates["cornered_exit"] = True
+    return bound_advisor_params(replace(params, **updates)) if updates else params
+
+
+def main() -> int:
+    args = parse_args()
+    if not args.allow_live_runs:
+        print(f"No runs started. {LIVE_RUN_NOTICE} Pass --allow-live-runs to enable them.", file=sys.stderr)
+        return 2
+    if args.runs < 1:
+        print("--runs must be at least 1.", file=sys.stderr)
+        return 2
+    if args.hard_stop_s < 0:
+        print("--hard-stop-s must be zero (off) or greater.", file=sys.stderr)
+        return 2
+    if args.stop_before_standstill_s < 0:
+        print("--stop-before-standstill-s must be zero (off) or greater.", file=sys.stderr)
+        return 2
+    if args.policy == "model" and args.model is None:
+        print("Provide a model .zip file, or use --policy heuristic.", file=sys.stderr)
+        return 2
+    if (args.adaptive_heuristic or args.tuned_heuristic) and args.policy != "heuristic":
+        print("--adaptive-heuristic and --tuned-heuristic require --policy heuristic.", file=sys.stderr)
+        return 2
+    trail_flags = (args.trail_late_switch_s, args.trail_rival_margin_s)
+    if any(value is not None for value in trail_flags) and args.policy != "heuristic":
+        print("--trail-late-switch-s and --trail-rival-margin-s require --policy heuristic.", file=sys.stderr)
+        return 2
+    if args.ground_long_px is not None and args.policy != "heuristic":
+        print("--ground-long-px requires --policy heuristic.", file=sys.stderr)
+        return 2
+    if args.vault_strip_margin_s is not None and args.policy != "heuristic":
+        print("--vault-strip-margin-s requires --policy heuristic.", file=sys.stderr)
+        return 2
+    side_flags = (args.side_vault_s, args.trail_join_hold_s, args.manual_vault, args.opening_vault_s)
+    side_set = (
+        args.side_vault_s is not None
+        or args.trail_join_hold_s is not None
+        or args.manual_vault
+        or args.opening_vault_s is not None
+    )
+    if side_set and args.policy != "heuristic":
+        print(
+            "--side-vault-s, --trail-join-hold-s, --manual-vault and --opening-vault-s require --policy heuristic.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.opening_vault_s is not None and args.side_vault_s is None:
+        print("--opening-vault-s needs --side-vault-s: it times its jumps the same way.", file=sys.stderr)
+        return 2
+    lane_flags = (args.ahead_cone_cost, args.trail_reach_lanes, args.trail_cone_jump)
+    lane_set = args.ahead_cone_cost is not None or args.trail_reach_lanes is not None or args.trail_cone_jump
+    if lane_set and args.policy != "heuristic":
+        print(
+            "--ahead-cone-cost, --trail-reach-lanes and --trail-cone-jump require --policy heuristic.", file=sys.stderr
+        )
+        return 2
+    escape_flags = (args.strip_jump_commit_s, args.cornered_exit)
+    if (args.strip_jump_commit_s is not None or args.cornered_exit) and args.policy != "heuristic":
+        print("--strip-jump-commit-s and --cornered-exit require --policy heuristic.", file=sys.stderr)
+        return 2
+    if args.page_diagnostics and not args.telemetry:
+        print("--page-diagnostics needs --telemetry: the entries are saved with it.", file=sys.stderr)
+        return 2
+
+    model = None
+    if args.policy == "model":
+        from stable_baselines3 import DQN, PPO
+
+        model = {"ppo": PPO, "dqn": DQN}[args.algo].load(args.model)
+    adaptive_log = config.LOG_DIR / "advisor-learning.csv"
+    params = with_trail_timing(
+        load_advisor_params(adaptive_log, args.adaptive_heuristic or args.tuned_heuristic), *trail_flags
+    )
+    params = with_jump_timing(params, args.ground_long_px)
+    params = with_vault_strips(params, args.vault_strip_margin_s)
+    params = with_side_options(params, *side_flags)
+    params = with_lane_options(params, *lane_flags)
+    params = with_escape_options(params, *escape_flags)
+    advisor = StrategyAdvisor(params)
+    policy_name = str(args.model) if model is not None else "heuristic"
+    # Tells these runs apart in the logs.
+    if params.trail_late_switch_s is not None:
+        policy_name += f"+trail-late{params.trail_late_switch_s:+.2f}"
+    if params.trail_rival_margin_s is not None:
+        policy_name += f"+trail-rival{params.trail_rival_margin_s:.2f}"
+    if params.ground_long_px is not None:
+        policy_name += f"+ground-long{params.ground_long_px:g}"
+    if params.vault_strip_margin_s is not None:
+        policy_name += f"+vault-strips{params.vault_strip_margin_s:g}"
+    if params.side_vault_s is not None:
+        policy_name += f"+side-vault{params.side_vault_s:g}"
+    if params.opening_vault_s is not None:
+        policy_name += f"+opening-vault{params.opening_vault_s:g}"
+    if params.trail_join_hold_s is not None:
+        policy_name += f"+trail-join{params.trail_join_hold_s:g}"
+    if params.manual_vault:
+        policy_name += "+manual-vault"
+    if params.ahead_cone_cost is not None:
+        policy_name += f"+ahead-cone{params.ahead_cone_cost:g}"
+    if params.trail_reach_lanes != AdvisorParams.trail_reach_lanes:
+        policy_name += f"+trail-reach{params.trail_reach_lanes}"
+    if params.trail_cone_jump:
+        policy_name += "+trail-cone-jump"
+    if params.strip_jump_commit_s is not None:
+        policy_name += f"+jump-commit{params.strip_jump_commit_s:g}"
+    if params.cornered_exit:
+        policy_name += "+cornered-exit"
+    env = BrowserRacingEnv(
+        allow_live_runs=True,
+        max_live_runs=args.runs,
+        headless=args.headless,
+        stop_before_end=args.stop_before_end,
+        stop_on_hit=args.stop_on_hit,
+        stop_on_missed_strip=args.stop_on_missed_strip,
+        stop_on_strip_warning=args.stop_on_strip_warning,
+        recorder=RunRecorder() if args.telemetry else None,
+        page_diagnostics=args.page_diagnostics,
+        hard_stop_s=args.hard_stop_s,
+        stop_before_standstill_s=args.stop_before_standstill_s,
+        manual_vault=args.manual_vault,
+    )
+    if args.hard_stop_s:
+        print(f"Hard stop: a run still going when its HUD timer reaches {args.hard_stop_s:g} s is closed unfinished.")
+    if args.stop_before_standstill_s:
+        print(
+            f"Standstill stop: a run whose charge is gone is closed {args.stop_before_standstill_s:g} s before it "
+            "would coast to a stop."
+        )
+    if args.manual_vault:
+        print(
+            "Manual vault: the advisor sends no vault keys of its own; send them by hand while the car is in the air. "
+            "Where the car lands is read off the camera."
+        )
+    best_time: float | None = None
+    try:
+        for run in range(1, args.runs + 1):
+            obs, info = env.reset()
+            advisor.reset()
+            metrics = DrivingMetrics()
+            total_reward = 0.0
+            done = False
+            while not done:
+                previous_view, previous_state = env.last_lane_view, env.hud_state
+                if model is not None:
+                    action, _ = model.predict(obs, deterministic=not args.stochastic)
+                    press_delay_s, key_gap_s = 0.0, None
+                else:
+                    action = advisor.act(previous_view, previous_state, time.perf_counter())
+                    press_delay_s, key_gap_s = advisor.press_delay_s, advisor.key_gap_s
+                    metrics.note_advice(advisor.note)
+                    if advisor.note and env.recorder is not None:
+                        env.recorder.event(advisor.note)
+                obs, reward, terminated, truncated, info = env.step(int(action), press_delay_s, key_gap_s)
+                metrics.update(previous_view, int(action), previous_state, env.hud_state, time.perf_counter())
+                total_reward += reward
+                done = terminated or truncated
+
+            outcome = info["outcome"] or ("error" if "error" in info else "truncated")
+            timestamp = datetime.now(timezone.utc).isoformat()
+            append_log(
+                args.log,
+                {
+                    "timestamp": timestamp,
+                    "automated": True,
+                    "model": policy_name,
+                    "run": run,
+                    "outcome": outcome,
+                    "distance_km": info["distance_km"],
+                    "run_time_s": info["run_time_s"],
+                    "reward": round(total_reward, 3),
+                },
+            )
+            summary = metrics.summary()
+            used_params = asdict(advisor.params)
+            # A run cut short by an environment error says nothing about the driving: do not tune on it.
+            learn = args.adaptive_heuristic and "error" not in info
+            next_params = adapt_advisor_params(advisor.params, summary) if learn else advisor.params
+            append_log(
+                args.metrics_log,
+                {
+                    "timestamp": timestamp,
+                    "model": policy_name,
+                    "run": run,
+                    "outcome": outcome,
+                    "distance_km": info["distance_km"],
+                    **summary,
+                },
+                METRIC_FIELDS,
+            )
+            if model is None:
+                append_log(
+                    config.LOG_DIR / "advisor-parameters.csv",
+                    {
+                        "timestamp": timestamp,
+                        "run": run,
+                        "distance_km": info["distance_km"],
+                        **{name: summary[name] for name in ADVISOR_METRICS},
+                        **{name: used_params[name] for name in ADVISOR_PARAMS},
+                    },
+                    ADVISOR_FIELDS,
+                )
+                if args.adaptive_heuristic:
+                    append_log(
+                        adaptive_log,
+                        {
+                            "timestamp": timestamp,
+                            "run": run,
+                            "distance_km": info["distance_km"],
+                            **{name: summary[name] for name in ADVISOR_METRICS},
+                            "params_json": json.dumps(used_params, sort_keys=True),
+                            "next_params_json": json.dumps(asdict(next_params), sort_keys=True),
+                        },
+                        ADAPTIVE_FIELDS,
+                    )
+                    advisor.params = next_params
+                    print(
+                        "Advisor update: "
+                        f"strip_value={next_params.strip_value:.2f}, "
+                        f"strip_reach_s={next_params.strip_reach_s:.2f}, "
+                        f"strip_switch_hold_s={next_params.strip_switch_hold_s:.2f}, "
+                        f"strip_late_switch_s={next_params.strip_late_switch_s:.2f}, "
+                        f"early_trail_value={next_params.early_trail_value:.2f}, "
+                        f"trail_min_s={next_params.trail_min_s:.2f}, "
+                        f"trail_exit_s={next_params.trail_exit_s:.2f}"
+                    )
+            if info["finished"] and info["run_time_s"] is not None:
+                best_time = info["run_time_s"] if best_time is None else min(best_time, info["run_time_s"])
+            print(
+                f"Run {run}: {outcome}, distance={info['distance_km']} km, "
+                f"time={info['run_time_s']} s, reward={total_reward:.2f}"
+            )
+            print("Driving: " + ", ".join(f"{name}={value}" for name, value in summary.items()))
+            if info.get("result_text"):
+                print(f"Result panel: {info['result_text']!r}")
+            if info.get("telemetry"):
+                print(f"Telemetry: {info['telemetry']}")
+            if args.keep_open_on_finish and outcome == "finished":
+                print("Finished: no more runs; the browser stays open until its window is closed.", flush=True)
+                env.wait_until_closed()
+                break
+            if args.result_dwell_s > 0 and "error" not in info and outcome in ("finished", "ended"):
+                time.sleep(args.result_dwell_s)
+                shown = result_panel_text(env)
+                print(f"Result panel after {args.result_dwell_s:g} s: {shown!r}")
+            if "error" in info:
+                print(f"Stopping this batch after an environment error: {info['error']}", file=sys.stderr)
+                break
+    finally:
+        env.close()
+
+    print(f"Best finish time: {best_time} s" if best_time is not None else "No finished runs.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
