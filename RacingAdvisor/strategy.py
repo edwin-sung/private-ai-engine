@@ -743,6 +743,22 @@ class AdvisorParams:
     # before had 0.07 s to spare and landed before the strip, and after a trail detour in 062245Z, where the squeeze
     # was 0.03 s too late.
     cornered_exit: bool = False
+    # Trail stay, if set: drafting a rival car's trail with a cone or debris coming next in it and no strip to line up
+    # for, the car stays in the trail and jumps it, aimed at the middle of the window of clean jumps, rather than
+    # leave the trail before it, as the owner does. Where the trail lane is clear from the landing for a last-moment
+    # dodge, the car lands in it; where a rival car (or another obstacle) follows the cone too closely for that, as
+    # debris in a rival's trail mostly does, it leaves the trail in the air instead, at the latest time that is out of
+    # the lane rival_exit_margin_s (trail_rival_margin_s, if set) before it, into a neighbour clear from then until
+    # exit_clear_s after the landing. The HUD keeps showing drafting in the air (86 of 86 looks within 0.2 s after
+    # the 47 trail cone jumps of 3 Dec 2026). In 20 runs of that day, 89 lane keys left a trail before a cone: 21
+    # crossings of the middle lane about 0.53 s before it, and 57 strip plans about 0.14 s before it, with the next
+    # obstacle 0.18-0.34 s behind the cone in almost all of them. Replayed over those runs with it set, the car jumped
+    # 80 cones from a trail, landing in it after 68 and leaving it in the air after 12, and stayed in the trail lane
+    # 0.42 s longer per jump on average; the lane keys leaving a trail with a cone next other than for a strip fell
+    # from 23 to 7, while strip plans, which come first, still left it 52 times. The one landing that overlapped
+    # what the jump cleared (by 0.05 s, at 900 km in 061120Z) came over the game hitch there, where the live car
+    # jumped the same cone 0.03 s sooner without a hit.
+    trail_stay_jump: bool = False
 
 # Mission objective: collect every strip, draft as much as possible, avoid hits.
 MISSION_WEIGHTS = {"strip_pickups": 10.0, "drafting_s": 3.0, "hits": -10.0}
@@ -1122,9 +1138,13 @@ class StrategyAdvisor:
        a car in an edge lane with no trail beside it steps into a free middle lane toward one in the far edge lane.
        With trail_cone_jump, a cone in the trail before such a late switch is jumped at the last safe moment rather
        than left for the strip's lane early, if the switch from the landing still lines the car up for the strip.
+       With trail_stay_jump and no strip to line up for, a cone coming next in the trail is jumped from it rather
+       than left: the car lands in the trail if that leaves room for a last-moment dodge, or else leaves it in the
+       air for a neighbour clear past the landing.
     4. Leave a lane before reaching an obstacle, moving to a free neighbour. On a strip, lined up for one, or in
-       a trail, leave only at the last safe moment. Behind an obstacle too long to jump (a rival car), leave early
-       whatever the lane holds. Prefer a lane change to a jump; when no neighbour is free, cross the middle lane
+       a trail, leave only at the last safe moment (with trail_stay_jump, a trail only for what cannot be jumped).
+       Behind an obstacle too long to jump (a rival car), leave early whatever the lane holds. Prefer a lane
+       change to a jump; when no neighbour is free, cross the middle lane
        to the far edge lane if there is time, or else jump at the look nearest the middle of the window in which
        the car is in the air as the obstacle arrives and lands after it has passed. A cone too close for an
        ordinary dodge is jumped, unless a move onto a strip still takes the car out of the lane in time.
@@ -1182,6 +1202,11 @@ class StrategyAdvisor:
         self._opening_cone: float | None = None  # when the cone an opening vault keeps the car in its lane for arrives
         # A hop under way (see _hop_exit): (lane moved into, when its key was sent), until its jump key is sent.
         self._hop: tuple[int, float] | None = None
+        # A trail stay jump that leaves the trail in the air (see _trail_stay): (trail lane, lane to move into, when
+        # to send the key, when the jump key was sent); and the trail lane and when the cone a trail stay holds the
+        # car in it for arrives.
+        self._trail_exit: tuple[int, int, float, float] | None = None
+        self._trail_held: tuple[int, float] | None = None
         self._state: HudState | None = None  # the HUD last read
         self._kmh: float | None = None  # the speed last read off the HUD, which sets how long a jump lasts
         self.press_delay_s = 0.0
@@ -1242,7 +1267,13 @@ class StrategyAdvisor:
         self.note = None
         self._side_jump = False
         action = self._decide(view, state, now)
-        if action == JUMP and self._vault is None and not self._side_jump and not self.params.manual_vault:
+        if (
+            action == JUMP
+            and self._vault is None
+            and self._trail_exit is None
+            and not self._side_jump
+            and not self.params.manual_vault
+        ):
             self._vault_on_jump(view, state, now)
         return action
 
@@ -1267,6 +1298,9 @@ class StrategyAdvisor:
         air = self._air_key(current, now, step_s)
         if air is not None:
             return air
+        out = self._trail_air_exit(current, now, step_s)
+        if out is not None:
+            return out
         if self._busy(current, now):
             steer = self._air_steer(view, current, now, step_s)
             if steer is not None:
@@ -1371,6 +1405,13 @@ class StrategyAdvisor:
                     self.note = "trail cone jump"
                 return action
             plan = self._strip_plan(current, lanes, speed, now, start, latest=drafting)
+            held = self._trail_held is not None and self._trail_held[0] == current and self._trail_held[1] > now
+            if plan is None and params.trail_stay_jump and not riding and (drafting or held):
+                # Stay in the trail over a cone in it rather than leave before it, landing in the trail or leaving
+                # it in the air before what follows the cone.
+                stay = self._trail_stay(current, until, now, wait, step_s, scores)
+                if stay is not None:
+                    return stay
             if until[current] < params.lane_change_s and self._short(current):
                 # Too late for an ordinary dodge, but the car is out of its lane leave_lane_s after a key reaches
                 # the game: a strip plan that leaves in time with its key due before the next look still beats
@@ -1909,6 +1950,171 @@ class StrategyAdvisor:
             self.key_gap_s = params.sequence_gap_s
             self.note = "hop jump"
         return action
+
+    def _trail_stay(
+        self, current: int, until: list[float], now: float, wait: float, step_s: float, scores: list[float]
+    ) -> int | None:
+        """With trail_stay_jump, drafting with a cone or debris coming next in the trail and no strip to line up for:
+        jump it with the key reaching the game in the middle of the window of clean jumps (see _hop_jump), or STAY
+        until that key is due; None to leave it to the other rules.
+
+        The car lands in the trail if the trail lane is clear from the landing for a last-moment dodge with the rival
+        margin to spare and, if something arrives there within early_dodge_s of that, a neighbour is clear for such a
+        dodge. Otherwise it leaves the trail in the air (see _trail_way_out), its lane key reaching the game
+        sequence_gap_s after the jump key at the soonest and the car out of the lane before what follows the cone with
+        the rival margin to spare. A jump that lands in the trail early in the run is timed for an opening vault
+        instead where one can be (see _opening_vault).
+        """
+        params = self.params
+        latency = params.input_latency_s
+        lead = until[current]
+        press = now + wait + latency
+        if not math.isfinite(lead) or lead < params.min_jump_lead_s or not self._short(current):
+            return self._trail_stay_dropped(now)
+        rise = params.jump_rise_s
+        middle = max(rise, (rise + self._latest_lead(current)) / 2)
+        jump = now + wait + max(0.0, min(lead - middle, lead - params.min_jump_lead_s))
+        if self._last_jump_at is not None:
+            jump = max(jump, self._last_jump_at + self._rejump_s())
+        if jump + latency > press + lead - params.min_jump_lead_s + 1e-9:
+            return self._trail_stay_dropped(now)
+        land = jump + self._air_s()
+        low = land - params.land_clear_s
+        following = self._trail_following(current, low)
+        spare = self._trail_spare()
+        lands = following >= land + params.lane_change_s + params.late_dodge_margin_s + step_s + spare
+        if lands and following < land + params.lane_change_s + params.early_dodge_s + step_s:
+            last = following - spare - params.leave_lane_s - params.plan_margin_s - params.late_dodge_margin_s
+            lands = self._trail_way_out(current, land + latency + step_s, last, low, land, scores) is not None
+        way_out = None
+        if not lands:
+            first = jump + latency + params.sequence_gap_s
+            last = min(following - spare - params.leave_lane_s - params.plan_margin_s, land - params.plan_margin_s)
+            way_out = self._trail_way_out(current, first, last, low, land, scores)
+            if way_out is None:
+                return self._trail_stay_dropped(now)
+        elif params.opening_vault_s is not None:
+            opening = self._opening_vault(current, until, press, now, wait, step_s, scores)
+            if opening is not None:
+                return opening
+        self._trail_held = (current, press + lead)
+        action = self._jump_after_strip(lead, now, wait, step_s, None, before_s=middle)
+        if action != JUMP:
+            return action
+        self._trail_held = None
+        self._transit = None
+        if way_out is None:
+            self.note = "trail stay jump"
+        else:
+            key, side = way_out
+            jump_at = self._last_jump_at if self._last_jump_at is not None else jump
+            self._trail_exit = (current, side, key - latency, jump_at)
+            self.note = f"trail stay jump, out {side}"
+        return action
+
+    def _trail_stay_dropped(self, now: float) -> None:
+        """None, noting a trail stay given up before its jump: the other rules take over."""
+        if self._trail_held is not None and self._trail_held[1] > now:
+            self.note = "trail stay dropped"
+        self._trail_held = None
+        return None
+
+    def _trail_spare(self) -> float:
+        """The margin a car leaving a trail keeps before the rival car: trail_rival_margin_s if set."""
+        params = self.params
+        return params.rival_exit_margin_s if params.trail_rival_margin_s is None else params.trail_rival_margin_s
+
+    def _trail_following(self, lane: int, low: float) -> float:
+        """When the first obstacle in `lane` that a jump is not clear of, the car being low again at `low`, reaches
+        the car; inf if none is in sight."""
+        return min((enter for enter, leave in self.obstacles.windows(lane) if leave > low), default=math.inf)
+
+    def _trail_way_out(
+        self,
+        lane: int,
+        first: float,
+        last: float,
+        low: float,
+        land: float,
+        scores: Sequence[float] | None = None,
+        prefer: int | None = None,
+    ) -> tuple[float, int] | None:
+        """The latest time from `first` to `last` at which a lane key may reach the game to take the car out of
+        `lane` into a neighbour, and that neighbour (`prefer` if it is one, else the one scoring best); None if
+        there is none.
+
+        The neighbour has to be clear from when the car is in it until exit_clear_s after that or after the landing
+        at `land` of the jump the car is in the air from, whichever is later, but for whatever has gone from beside
+        the car by `low`, which the jump clears. The time is kept plan_edge_s inside the run of those that work
+        where it can be.
+        """
+        params = self.params
+
+        def clear(key: float) -> list[int]:
+            start = max(key + params.enter_lane_s - params.plan_margin_s, low)
+            end = max(key, land) + params.exit_clear_s
+            return [
+                side
+                for side in (lane - 1, lane + 1)
+                if 0 <= side < self.obstacles.lanes and not self.obstacles.blocked(side, start, end)
+            ]
+
+        if last < first:
+            return None
+        sides: list[int] = []
+        key = first
+        for tick in range(math.floor((last - first) / PLAN_TICK_S + 1e-6), -1, -1):
+            key = first + tick * PLAN_TICK_S
+            sides = clear(key)
+            if sides:
+                break
+        if not sides:
+            return None
+        inner = key - params.plan_edge_s
+        if inner >= first:
+            kept = [side for side in clear(inner) if side in sides]
+            if kept:
+                key, sides = inner, kept
+        if prefer is not None and prefer in sides:
+            return key, prefer
+        return key, max(sides, key=lambda side: 0.0 if scores is None else scores[side])
+
+    def _trail_air_exit(self, current: int, now: float, step_s: float) -> int | None:
+        """The lane key out of the trail of a trail stay jump that leaves it in the air (see _trail_stay), planned
+        again at every look from what has been seen since, or None until it is due.
+
+        The plan is dropped once the car is not in the trail's lane or another key has been sent since the jump. If
+        the trail lane turns out clear from the landing for a last-moment dodge, the car lands in it instead; if no
+        way out works any more, the key goes out as planned.
+        """
+        if self._trail_exit is None:
+            return None
+        params = self.params
+        lane, side, due, jump = self._trail_exit
+        if current != lane or self._last_key_at != jump or now > due + step_s:
+            self._trail_exit = None
+            return None
+        latency = params.input_latency_s
+        land = jump + self._air_s()
+        low = land - params.land_clear_s
+        following = self._trail_following(lane, low)
+        spare = self._trail_spare()
+        first = max(jump + latency + params.sequence_gap_s, now + latency)
+        last = min(following - spare - params.leave_lane_s - params.plan_margin_s, land - params.plan_margin_s)
+        fresh = self._trail_way_out(lane, first, last, low, land, prefer=side)
+        if fresh is not None:
+            due, side = fresh[0] - latency, fresh[1]
+            self._trail_exit = (lane, side, due, jump)
+        elif following >= land + params.lane_change_s + params.late_dodge_margin_s + step_s + spare:
+            self._trail_exit = None
+            self.note = "trail stay landing"
+            return None
+        if due - now >= step_s:
+            return None
+        self._trail_exit = None
+        self.note = f"trail air exit {side}"
+        self.key_gap_s = params.sequence_gap_s
+        return self._move(lane, side, now, self._wait(now, params.sequence_gap_s), due - now)
 
     def _chain_jump(self, lead: float, latest: float, now: float, wait: float, step_s: float) -> int:
         """Jump the first of a chain of cones so as to land as soon as it has passed, for the most time before the

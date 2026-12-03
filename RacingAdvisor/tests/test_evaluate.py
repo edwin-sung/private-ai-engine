@@ -265,23 +265,25 @@ class OptionCheckTests(unittest.TestCase):
 
     def test_hands_the_escape_options_to_the_advisor_within_bounds_only_when_asked_to(self):
         cases = (
-            ([], (None, False)),
-            (["--strip-jump-commit-s", "0.3", "--cornered-exit"], (0.3, True)),
-            (["--strip-jump-commit-s", "9"], (0.5, False)),
+            ([], (None, False, False)),
+            (["--strip-jump-commit-s", "0.3", "--cornered-exit", "--trail-stay-jump"], (0.3, True, True)),
+            (["--strip-jump-commit-s", "9"], (0.5, False, False)),
         )
         for extra, expected in cases:
             with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
                 self.env_kwargs(*extra)
 
             params = advisor_class.call_args.args[0]
-            self.assertEqual((params.strip_jump_commit_s, params.cornered_exit), expected)
+            self.assertEqual((params.strip_jump_commit_s, params.cornered_exit, params.trail_stay_jump), expected)
 
     def test_refuses_the_escape_options_for_a_model(self):
-        for flags in (("--strip-jump-commit-s", "0.3"), ("--cornered-exit",)):
+        for flags in (("--strip-jump-commit-s", "0.3"), ("--cornered-exit",), ("--trail-stay-jump",)):
             code, message = self.refused("model.zip", "--allow-live-runs", *flags)
 
             self.assertEqual(code, 2)
-            self.assertIn("--strip-jump-commit-s and --cornered-exit require --policy heuristic", message)
+            self.assertIn(
+                "--strip-jump-commit-s, --cornered-exit and --trail-stay-jump require --policy heuristic", message
+            )
 
 
 class ResultPanelTextTests(unittest.TestCase):

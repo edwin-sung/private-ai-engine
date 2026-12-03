@@ -292,6 +292,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--trail-stay-jump",
+        action="store_true",
+        help=(
+            "Heuristic only: drafting a rival's trail with a cone or debris coming next in it and no strip to line up "
+            "for, stay in the trail and jump it rather than leave before it, landing in the trail, or leaving it in "
+            "the air before a rival car close behind the cone, into a neighbouring lane that is clear."
+        ),
+    )
+    parser.add_argument(
         "--page-diagnostics",
         action="store_true",
         help=(
@@ -419,14 +428,16 @@ def with_lane_options(
 
 
 def with_escape_options(
-    params: AdvisorParams, strip_jump_commit_s: float | None, cornered_exit: bool = False
+    params: AdvisorParams, strip_jump_commit_s: float | None, cornered_exit: bool = False, trail_stay_jump: bool = False
 ) -> AdvisorParams:
-    """`params` with committed timed jumps and the cornered exit set where given, within bounds."""
+    """`params` with committed timed jumps, the cornered exit and trail stay jumps set where given, within bounds."""
     updates: dict[str, object] = {}
     if strip_jump_commit_s is not None:
         updates["strip_jump_commit_s"] = strip_jump_commit_s
     if cornered_exit:
         updates["cornered_exit"] = True
+    if trail_stay_jump:
+        updates["trail_stay_jump"] = True
     return bound_advisor_params(replace(params, **updates)) if updates else params
 
 
@@ -483,9 +494,12 @@ def main() -> int:
             "--ahead-cone-cost, --trail-reach-lanes and --trail-cone-jump require --policy heuristic.", file=sys.stderr
         )
         return 2
-    escape_flags = (args.strip_jump_commit_s, args.cornered_exit)
-    if (args.strip_jump_commit_s is not None or args.cornered_exit) and args.policy != "heuristic":
-        print("--strip-jump-commit-s and --cornered-exit require --policy heuristic.", file=sys.stderr)
+    escape_flags = (args.strip_jump_commit_s, args.cornered_exit, args.trail_stay_jump)
+    escape_set = args.strip_jump_commit_s is not None or args.cornered_exit or args.trail_stay_jump
+    if escape_set and args.policy != "heuristic":
+        print(
+            "--strip-jump-commit-s, --cornered-exit and --trail-stay-jump require --policy heuristic.", file=sys.stderr
+        )
         return 2
     if args.page_diagnostics and not args.telemetry:
         print("--page-diagnostics needs --telemetry: the entries are saved with it.", file=sys.stderr)
@@ -534,6 +548,8 @@ def main() -> int:
         policy_name += f"+jump-commit{params.strip_jump_commit_s:g}"
     if params.cornered_exit:
         policy_name += "+cornered-exit"
+    if params.trail_stay_jump:
+        policy_name += "+trail-stay-jump"
     env = BrowserRacingEnv(
         allow_live_runs=True,
         max_live_runs=args.runs,

@@ -155,6 +155,41 @@ def leave_rival_trail(params, rival_at, strip_at, first=1.2, looks=12):
     return STAY, None
 
 
+def draft_over_cone(params, rival_at, side_cones=(), cone_at=1.6, looks=20):
+    """The keys (action, send time, note, key gap asked for) of an advisor drafting a rival car in the middle lane
+    that reaches the car at `rival_at`, with a cone in its trail reaching the car at `cone_at` and cones in the side
+    lanes as (lane, when it reaches the car); looks 0.1 s apart from 1.0 s, the car's lane following its keys."""
+    advisor = StrategyAdvisor(params)
+    sent, player = [], 1
+    for tick in range(looks):
+        now = 1.0 + 0.1 * tick
+        ahead = sorted(
+            (gap, length)
+            for gap, length in ((GAME_SCROLL * (cone_at - now), 7), (0.8 * GAME_SCROLL * (rival_at - now), 28))
+            if gap >= 20
+        )
+        trail = lane(trail=1.0, trail_here=1.0)
+        if ahead:
+            trail = lane(
+                obstacle=(1.0, 0.0, 0.0),
+                trail=1.0,
+                trail_here=1.0,
+                gap=ahead[0][0],
+                length=ahead[0][1],
+                behind=tuple(ahead[1:]),
+            )
+        sides = {0: CLEAR, 2: CLEAR}
+        for index, at in side_cones:
+            if GAME_SCROLL * (at - now) >= 20:
+                sides[index] = lane(obstacle=(1.0, 0.0, 0.0), gap=GAME_SCROLL * (at - now), length=7)
+        state = HudState(distance_km=100.0, route_km=1480.0, drafting=player == 1)
+        action = advisor.act(view([sides[0], trail, sides[2]], player=player, scroll=GAME_SCROLL), state, now)
+        if action != STAY:
+            sent.append((action, send_time(advisor, sent, now), advisor.note, advisor.key_gap_s))
+            player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+    return sent
+
+
 class ClassificationTests(unittest.TestCase):
     def test_classes_are_separated_by_colour_and_alpha(self):
         pixels = np.array([[CONE, TRAIL, STRIP, SHADOW]], dtype=np.uint8)
@@ -1389,6 +1424,44 @@ class AdvisorTests(unittest.TestCase):
         self.assertLessEqual(lined_up, 2.4 - 0.05)
         # A strip too soon after the cone for a switch from the landing is still left for before the cone.
         self.assertEqual([action for action, *_ in keys(params, strip_at=2.0)], [MOVE_UP])
+        # A strip to line up for still comes before staying in the trail over the cone.
+        self.assertEqual(keys(AdvisorParams(trail_stay_jump=True), strip_at=2.4), early)
+
+    def test_stays_in_a_trail_over_a_cone_in_it_and_lands_there_given_a_trail_stay_jump(self):
+        params = AdvisorParams(trail_stay_jump=True)
+        off = draft_over_cone(AdvisorParams(), rival_at=3.2)
+        self.assertEqual(off[0][0], MOVE_UP)
+        self.assertLess(off[0][1], 1.6 - 0.4)
+
+        stayed = draft_over_cone(params, rival_at=3.2)
+
+        jumped, jumped_at, note, _gap = stayed[0]
+        self.assertEqual((jumped, note), (JUMP, "trail stay jump"))
+        # The jump key reaches the game in the middle of the window of clean jumps over the cone.
+        latest = params.airborne_s - params.input_latency_s - params.land_clear_s - (7 + PLAYER_LENGTH_PX) / GAME_SCROLL
+        lead = 1.6 - (jumped_at + params.input_latency_s)
+        self.assertAlmostEqual(lead, (params.jump_rise_s + latest) / 2, delta=0.01)
+        # The car lands in the trail: it leaves only for the rival car, once landed.
+        self.assertTrue(all(at >= jumped_at + params.airborne_s for _action, at, *_ in stayed[1:]))
+
+    def test_leaves_a_trail_in_the_air_before_a_rival_car_close_behind_a_cone_given_a_trail_stay_jump(self):
+        params = AdvisorParams(trail_stay_jump=True)
+        self.assertEqual(draft_over_cone(AdvisorParams(), rival_at=1.85)[0][0], MOVE_UP)
+
+        (jumped, jumped_at, note, _), (moved, moved_at, out_note, gap) = draft_over_cone(params, rival_at=1.85)
+
+        self.assertEqual((jumped, note), (JUMP, "trail stay jump, out 0"))
+        self.assertEqual((moved, out_note, gap), (MOVE_UP, "trail air exit 0", params.sequence_gap_s))
+        self.assertGreaterEqual(moved_at - jumped_at, params.sequence_gap_s - 1e-9)
+        self.assertLess(moved_at, jumped_at + params.airborne_s)
+        out_of_lane = moved_at + params.input_latency_s + params.leave_lane_s
+        self.assertLessEqual(out_of_lane + params.plan_margin_s + params.rival_exit_margin_s, 1.85 + 1e-9)
+        # Into the other neighbour if a cone comes in the first before the car would be clear of it.
+        (_, _, note, _), (moved, *_) = draft_over_cone(params, rival_at=1.85, side_cones=[(0, 1.9)])
+        self.assertEqual((note, moved), ("trail stay jump, out 2", MOVE_DOWN))
+        # With neither neighbour clear, it leaves the trail before the cone as before.
+        blocked = [(0, 2.0), (2, 2.0)]
+        self.assertEqual(draft_over_cone(params, 1.85, blocked), draft_over_cone(AdvisorParams(), 1.85, blocked))
 
     def test_hops_ahead_of_a_cone_given_a_cornered_exit_when_a_rival_car_leaves_no_time_to_get_in_behind_it(self):
         # Runs 055700Z and 060403Z at 903 km: a rival car coming in the car's lane, and a cone in the only neighbour
@@ -1432,11 +1505,13 @@ class AdvisorTests(unittest.TestCase):
 
     def test_keeps_the_escape_options_off_by_default_and_within_bounds(self):
         defaults = bound_advisor_params(AdvisorParams())
-        wild = bound_advisor_params(AdvisorParams(strip_jump_commit_s=9.0, cornered_exit=True))
+        wild = bound_advisor_params(AdvisorParams(strip_jump_commit_s=9.0, cornered_exit=True, trail_stay_jump=True))
         other = bound_advisor_params(AdvisorParams(strip_jump_commit_s=-1.0))
 
-        self.assertEqual((defaults.strip_jump_commit_s, defaults.cornered_exit), (None, False))
-        self.assertEqual((wild.strip_jump_commit_s, wild.cornered_exit), (0.5, True))
+        self.assertEqual(
+            (defaults.strip_jump_commit_s, defaults.cornered_exit, defaults.trail_stay_jump), (None, False, False)
+        )
+        self.assertEqual((wild.strip_jump_commit_s, wild.cornered_exit, wild.trail_stay_jump), (0.5, True, True))
         self.assertEqual(other.strip_jump_commit_s, 0.0)
 
     def test_keeps_the_lane_options_off_by_default_and_within_bounds(self):
