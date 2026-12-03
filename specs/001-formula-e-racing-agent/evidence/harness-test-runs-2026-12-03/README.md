@@ -225,7 +225,8 @@ These two runs had first been put down to a stall because their wall time runs 6
 
 ## Possible next changes
 
-Proposed to the owner, not implemented:
+Proposed to the owner. The owner chose A and B; a closer look at the telemetry changed both fixes, which are described
+in the next section. C and F are not implemented.
 
 - A: never treat a rival car in the car's own lane as something to jump from behind, and leave a trail before cones
   block both neighbouring lanes.
@@ -235,3 +236,37 @@ Proposed to the owner, not implemented:
 - F: in `_through_middle`, need the middle lane clear from the moment the key reaches the game, or keep a margin
   after a cone's tracked tail larger than the present 0.05 s (`enter_lane_s - plan_margin_s`) before the car is
   counted in the lane.
+
+## Fixes for A and B
+
+Two opt-in options of the advisor in harness commit `d4f4e51`, each described in the harness `README.md`:
+`--strip-jump-commit-s` (B) and `--cornered-exit` (A). They were checked by replaying the telemetry of the opening
+batch offline (`decide_trace.py`, `batch_diff.py`) and are not yet tried live.
+
+- B, refined cause: the timing of `_jump_after_strip` was right, but the look it waited for came late. In the
+  batch, it left the jump to a later look 446 times. 3 of those waits were followed by a look more than 0.17 s later,
+  where the game hitches (about 902 and 1,371 km), and 2 of the 3 were the B hits. Between two looks in a row, the
+  cone's predicted arrival moved by 0.013 s (standard deviation).
+- B, fix: a timed jump whose key is due within `strip_jump_commit_s` of the earliest key is sent from this look,
+  delayed within the step. At 0.3 s, the replay has both B hits jump from the earlier look, with the key delayed
+  0.26 s (055808Z) and 0.19 s (060015Z). Over the 20 runs 306 decisions change, with no measurable difference in near
+  misses.
+- A, refined cause: in all three, the rival read 0.14 s closer than a look earlier. In 055700Z and 060403Z, at 903 km,
+  the strip plan left the rival 0.11 s, under `rival_exit_margin_s` (0.15 s), while a hop over the cone in the
+  neighbouring lane at the look before had 0.07 s to spare and landed before the strip there. In 062245Z the car came
+  back from a trail detour, and the key cooldown after the detour key held its squeeze in front of the cone back
+  0.03 s too long.
+- A, fix: with a rival car coming in the car's lane, no free neighbour and no strip plan with the margin to spare,
+  the car hops into a neighbouring lane ahead of a cone there at the last look that still can (`hop exit`), and jumps
+  the cone at least `sequence_gap_s` (0.18 s) after the lane key, aimed at the middle of the window of clean jumps and
+  after any strip there has passed (`hop jump`). A squeeze into a lane to jump what comes next there likewise follows
+  its lane key by `sequence_gap_s`. The replay hops at about 59.45 s in 055700Z and 060403Z, and squeezes at 17.56 s
+  in 062245Z; with the car put in the hop lane from then on, the jump key in 060403Z reaches the game at 59.70 s and
+  the car lands at about 60.25 s, before the strip there at 60.30 s, and in 062245Z it reaches the game at about
+  18.02 s, after the strip and before the cone at 18.14 s.
+- The ferry boat at Calais (about 1,199 km), 37-39 px long, reads as 33 px as it passes beside the car, so the first
+  replay also hopped away from it, where the car on the ground passed it with no hit 25 times out of 25. A rival car is
+  now an object longer than anything jumpable and shorter than `--ground-long-px`, with nothing beside the car; the
+  replay then changes only the three looks above (and the last look of 062245Z, after its hit).
+- Dropped: leaving a trail early before cones block both neighbouring lanes. 1 of the batch's 63 trail detours ended
+  in a hit, and nothing told it apart from the others.
