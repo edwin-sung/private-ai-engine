@@ -496,6 +496,93 @@ class WaitUntilClosedTests(unittest.TestCase):
 
 
 class TelemetryTests(unittest.TestCase):
+    def test_saves_control_inputs_with_clock_alignment_provenance_and_surrounding_looks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = RunRecorder(Path(directory))
+            recorder.start()
+            with mock.patch.object(recorder, "elapsed", side_effect=[0.5, 1.0, 1.5]):
+                for _ in range(3):
+                    recorder.record(0, hud(), LaneView.empty(), None)
+            recorder.input_command("Space", 0.9, 1.1)
+            recorder.record_inputs(
+                {
+                    "events": [
+                        {"t_ms": -600.0, "key": "ArrowUp", "type": "keydown", "repeat": False},
+                        {"t_ms": 500.0, "key": "Space", "type": "keydown", "repeat": False},
+                        {"t_ms": 700.0, "key": "ArrowDown", "type": "keydown", "repeat": False},
+                        {"t_ms": 720.0, "key": "ArrowDown", "type": "keyup", "repeat": False},
+                    ],
+                    "dropped": 0,
+                },
+                offset_s=0.5,
+                round_trip_s=0.02,
+            )
+            path = recorder.save("hit")
+            inputs = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))["inputs"]
+
+        self.assertEqual(inputs["status"], "recorded")
+        auto, down, up = inputs["events"]
+        self.assertEqual((auto["t"], auto["source"]), (1.0, "automation-window"))
+        self.assertEqual((down["t"], down["source"]), (1.2, "manual-candidate"))
+        self.assertEqual((down["before_look"], down["after_look"]), (1, 2))
+        self.assertEqual((up["key"], up["type"]), ("ArrowDown", "keyup"))
+        self.assertEqual(inputs["clock_round_trip_s"], 0.02)
+
+    def test_rejects_non_game_control_evidence_and_reports_unavailable_capture_explicitly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = RunRecorder(Path(directory))
+            recorder.start()
+            recorder.record(0, hud(), LaneView.empty(), None)
+            with self.assertRaisesRegex(ValueError, "control"):
+                recorder.input_command("KeyA", 0.1, 0.2)
+            recorder.inputs_unavailable("page closed")
+            path = recorder.save("hit")
+            inputs = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))["inputs"]
+        self.assertEqual(inputs, {"status": "unavailable", "reason": "page closed"})
+
+    def test_records_automated_command_intervals_in_manual_mode_even_when_sending_fails(self):
+        for fails in (False, True):
+            with self.subTest(fails=fails), tempfile.TemporaryDirectory() as directory:
+                recorder = RunRecorder(Path(directory))
+                recorder.start()
+                env = StepWiringTests().env(manual_vault=True, recorder=recorder)
+                env._page.is_closed.return_value = False
+                raw = {"now": 1000.0, "events": [], "dropped": 0}
+                env._page.evaluate.side_effect = (
+                    lambda script, *args: StepWiringTests.RAW if script == OBSERVE_SCRIPT else raw
+                )
+                if fails:
+                    env._page.keyboard.press.side_effect = PlaywrightError("test disconnect")
+                with mock.patch.object(recorder, "input_command", wraps=recorder.input_command) as command:
+                    env.step(1)
+                key, before, after, completed = command.call_args.args
+                self.assertEqual((key, completed), ("ArrowUp", not fails))
+                self.assertLessEqual(before, after)
+
+    def test_captures_page_controls_before_closing_and_omits_them_without_manual_mode(self):
+        from browser_env import CONTROL_INPUT_DUMP_SCRIPT
+
+        for manual in (False, True):
+            with self.subTest(manual=manual), tempfile.TemporaryDirectory() as directory:
+                recorder = RunRecorder(Path(directory))
+                recorder.start()
+                recorder.record(0, hud(), LaneView.empty(), None)
+                env = StepWiringTests().env(manual_vault=manual, recorder=recorder)
+                page = env._page
+                page.is_closed.return_value = False
+                page.evaluate.side_effect = None
+                page.evaluate.return_value = {"now": 1000.0, "events": [], "dropped": 0}
+                env._context = mock.Mock()
+                env._close_browser()
+                path = recorder.save("hit")
+                meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+                self.assertEqual("inputs" in meta, manual)
+                if manual:
+                    page.evaluate.assert_called_once_with(CONTROL_INPUT_DUMP_SCRIPT)
+                    self.assertEqual(meta["inputs"]["status"], "recorded")
+                else:
+                    page.evaluate.assert_not_called()
+
     def test_saves_steps_and_request_paths_without_queries_or_static_files(self):
         with tempfile.TemporaryDirectory() as directory:
             recorder = RunRecorder(Path(directory))

@@ -41,6 +41,54 @@ Training and evaluation both use a 350 ms minimum gap between non-neutral key ac
 
 ## Driving strategy
 
+Current priority order (owner clarification, 3 Dec 2026):
+
+1. **Ride green strips completely, grounded.** Never jump while on a strip, even to avoid an otherwise
+   unavoidable hit. A jump after it must wait for the measured end plus the full-pickup clearance. If that
+   leaves less than the usual 80 ms jump lead, attempt the jump immediately at full clearance while at least
+   50 ms (half the jump rise time) remains before the obstacle. Such tight-gap attempts may still be too late
+   to clear the cone and are recorded as `post-strip jump: tight gap`. If even that window is unavailable,
+   take a safe adjacent-lane escape where possible; otherwise stay grounded.
+   A visible strip with no measured end does not grant permission to jump. With `--stop-on-hit`, an actual
+   hit still closes the browser; this rule does not proactively close a run.
+2. **Hold long drafting trails and jump obstacles in the same lane when safe.** The active gameplay options
+   `--trail-stay-jump`, `--trail-cone-jump` and `--steady-lanes` favour this over unnecessary lane changes.
+   A jump must still have a safe landing or escape; rival cars themselves are not ordinary jumpable obstacles.
+3. **Vault only when it costs neither a strip nor sustained drafting.** With `--manual-vault`, the player
+   supplies the quick midair lane keys; the advisor supplies safe jumps and reads the landing lane.
+
+For a trail followed by a strip in an adjacent lane, draft as long as a safe late switch still permits the
+whole strip. Jump within the trail first only if there is enough room to benefit and still make that full
+pickup, whether switching in the air or after landing. If the car is too parallel for a useful vault, or a
+jump would cost the full strip, favour the strip. A blocked jump is recorded as `strip hold: jump blocked`;
+it does not consume the advisor's jump or key cooldown.
+
+With `--trail-reach-lanes 2`, a visible strip in the current edge lane no longer automatically rules out a
+two-lane detour to a clear far-edge trail. The advisor checks the outbound middle lane, trail occupancy and
+planned return through the middle lane, and only takes the detour when it can line up before the strip and
+gain enough drafting time. It does not enter a trail blocked by a cone on the strength of this detour alone;
+the existing trail-cone jump planner applies once the car is already drafting.
+
+The findings below describe how the original advisor evolved; later options and the priority order above
+supersede its older preference for dodging over jumping.
+
+With `--manual-vault --telemetry`, future runs also save game-control evidence under `inputs` in each telemetry
+JSON. Only trusted ArrowUp, ArrowDown and Space keydown/keyup events in the game's top page are observed;
+editable fields, browser shortcuts, other hosts and other keys are excluded. The observer never consumes keys.
+This is not a global keyboard logger.
+
+Each event has a recorder-relative timestamp, repeat flag and indices of the surrounding captured looks.
+Automated key commands have start/end intervals. Same-key events overlapping those intervals, including clock
+alignment uncertainty, are labelled `automation-window`: they cannot distinguish an automated key from a
+simultaneous manual key. Other events are `manual-candidate`, not proof of intent or a successful vault.
+Clock uncertainty, dropped events and unavailable capture are reported explicitly. No extra browser calls
+are made per key; the buffer is read once before closing the page.
+
+These are demonstrations for review, not automatic parameter updates. Review candidate interventions against
+the adjacent captures, HUD outcomes, strip completion and surrounding automated keys before proposing a
+context-specific correction. Do not copy failed or ambiguous interventions or relax strip priority.
+Older telemetry without `inputs` cannot reliably reconstruct physical key timing.
+
 `strategy.py` encodes what was learned from two recorded runs of the prototype (a best run of about 1,245 km and a poorer run of about 1,196 km, 1080p at 30 fps; HUD values and charge were read with OCR). Two runs are anecdotal, not statistics, and OCR counts were noisy, so treat the numbers as indicative.
 
 | Finding | Evidence | Rule it became |
@@ -60,7 +108,11 @@ How it is used:
 - **Reward shaping (training):** small terms from `config.STRATEGY_WEIGHTS`: chain growth and drafting in a clear lane (bonus), jumps, unneeded jumps, quick reversals, steering into a blocked lane and obstacles in the lane ahead (penalties), and a bonus for leaving a blocked lane. They are small next to the progress, hit and finish rewards. Disable them with `python train.py ... --no-strategy-shaping`.
 - **Rule-based advisor:** `StrategyAdvisor` applies the rules above directly. `ObstacleTracker` follows the nearest obstacle in each lane, measures how fast it closes (rival cars close more slowly than the road scrolls) and keeps obstacles that have slipped under the floating text until they have passed, so the advisor knows when each obstacle is beside the car in every lane. The advisor also remembers when each strip reaches the car and when its end passes it, because a strip beside the car is hard to see.
   - **Lining up for a strip:** for every strip in another lane within reach, it tries key times in 10 ms steps. The lane being left must be clear until 0.03 s after the key reaches the game, and the lane being entered must have nothing beside the car 0.15 s after it. A middle lane crossed on the way must be clear for the whole crossing; the second key goes one 0.35 s key cooldown after the first and is re-checked before it is pressed. The strip's lane must let the car ride the whole strip; a cone before the strip in that lane may be jumped if the car lands before the strip arrives. Plans with the fewest jumps win, then the soonest strip, so a strip always beats a trail. From open road the car moves at the first workable moment. From a rival car's trail it drafts until the last one, lining up 0.08 s before the strip, or up to 0.10 s after its front reaches the car when it cannot make it sooner.
-  - **Riding and leaving:** on a strip, no key reaches the game until 0.10 s after the strip's end has passed the front of the car. A cone after the strip is then jumped as late as is safe: the key reaches the game 0.10 s before the cone, and never later than 0.08 s before it. Keys are timed within a step: the environment holds a key back by the advisor's `press_delay_s`.
+  - **Riding and leaving:** normally, no key leaves a strip until 0.10 s after its end has passed the front of
+    the car. A cone after the strip is then jumped as late as is safe: the key reaches the game 0.10 s before
+    the cone, and never later than 0.08 s before it. If those bounds conflict, the advisor may take a safe lane
+    escape but never a strip-clipping jump, even if a hit is otherwise unavoidable. Keys are timed within a
+    step: the environment holds a key back by the advisor's `press_delay_s`.
   - **Otherwise:** it joins a safe rival trail and drafts it until the last safe moment. It leaves a lane about 1 s before an obstacle for a free neighbour, or at the last safe moment when in a trail. With nothing in sight, it moves toward the lane where the next strip most often appears after the last one.
 
   Timings come from recorded telemetry and are starting points. Run the advisor as a baseline with `python evaluate.py --policy heuristic --allow-live-runs --runs 1`; no model is needed, and runs are logged the same way as a model's.
@@ -225,6 +277,19 @@ Optional run flags:
 - `--strip-jump-commit-s SECONDS` (`evaluate.py` with `--policy heuristic`): a timed jump (off a strip at its end, over a cone in a trail, after a cornered-exit hop or a landing) whose key is due less than this (0 to 0.5) after the earliest one is sent from this look, delayed within the step, rather than left to a later look whenever that is at least 1.5 steps away. The game hitches at the same places on the course (about 902 and 1,371 km), and the look after such a wait can come 0.17-0.24 s late off a stale frame: in the 20-run batch of 3 Dec 2026, 3 of 446 waits were followed by such a look, and 2 of those ended on the cone (055808Z and 060015Z, at about 119.4 s). Replaying their telemetry at 0.3, both jump from the earlier look, with the key delayed 0.26 and 0.19 s; over the 20 runs 306 decisions change, with no measurable difference in near misses. Off by default; the `model` suffix is `+jump-commit0.3`.
 - `--cornered-exit` (`evaluate.py` with `--policy heuristic`): with a rival car coming in the car's own lane (too long to jump and, with `--ground-long-px`, shorter than that, so not the ferry boat at Calais), no neighbour free and no strip plan that leaves the rival `rival_exit_margin_s` (0.15 s) to spare, the car hops into a neighbouring lane ahead of a cone there at the last look that still can, logged as `hop exit`, unless it can get into that lane behind the cone with that margin to spare. It jumps the cone at least `sequence_gap_s` (0.18 s) after the lane key, aimed at the middle of the window of clean jumps and after any strip in that lane has passed, logged as `hop jump`. A squeeze into a lane only to jump what comes next there likewise jumps `sequence_gap_s` after its lane key rather than after the key cooldown (0.35 s). In the 20-run batch of 3 Dec 2026, 3 hits came of a rival car reading 0.14 s closer than a look earlier: at 903 km in 055700Z and 060403Z, and after a trail detour in 062245Z, where the squeeze came 0.03 s too late. Replaying that batch's telemetry, the option changes only those three looks (hop exits at about 59.45 s, the squeeze at 17.56 s); with the car put in the hop lane from then on, the hop jump follows the lane key by 0.18 s or more and lands before the strip in that lane. A limit on trail detours was not added for 062245Z: 1 of the batch's 63 detours ended in a hit, and nothing told it apart from the others. Off by default; the `model` suffix is `+cornered-exit`.
 - `--trail-stay-jump` (`evaluate.py` with `--policy heuristic`): drafting a rival's trail with a cone or debris coming next in it and no strip to line up for, the car otherwise leaves the trail before the cone. With this, it stays in the trail and jumps the cone, its key reaching the game in the middle of the window of clean jumps, logged as `trail stay jump`. It lands in the trail if the trail lane is clear from the landing for a last-moment dodge with `trail_rival_margin_s` (else `rival_exit_margin_s`) to spare; early in the run such a jump is timed for an opening vault instead where one can be. Otherwise (debris mostly lies 0.2-0.3 s in front of the rival car), it leaves the trail in the air: the jump is logged as `trail stay jump, out N` and the lane key as `trail air exit N`, which reaches the game at least `sequence_gap_s` (0.18 s) after the jump key, as late as still takes the car out of the lane before what follows the cone, into a neighbour clear until `exit_clear_s` (0.8 s) after the landing. If neither works, the other rules take over (`trail stay dropped`). The HUD keeps showing drafting in the air (86 of 86 looks within 0.2 s after the trail cone jumps of 3 Dec 2026). Replaying that day's 20-run batch, with the car driven in a simulated lane from each trail stay: 80 jumps, 68 landing in the trail and 12 leaving it in the air, with 0.42 s more in the trail lane per jump on average than without (0.58 s over 20 jumps in the earlier 20-run batch). The lane keys that left a trail with a cone next, other than for a strip, fell from 23 to 7; strips still come first, so strip plans left it 52 times (57 without). One landing overlapped what the jump cleared by 0.05 s (at 900 km in 061120Z), across the game hitch there; the live car jumped the same cone 0.03 s sooner without a hit. With `--manual-vault`, press no vault keys in the air after a `trail stay jump, out N`: the advisor sends its own lane key then. Off by default; the `model` suffix is `+trail-stay-jump`.
+- `--steady-lanes` (`evaluate.py` with `--policy heuristic`): prefer staying in the current lane and jumping cones
+  or debris to early dodges or two-lane crossings when no strip needs a switch. Reuses the trail-stay planner's
+  landing and escape checks (and its `trail stay jump` / `trail air exit` event names), including outside trails;
+  it does not try to jump rival cars or override necessary escapes. While drafting, jumps keep the drafting boost.
+  Moves solely for fewer cones ahead or an unseen predicted strip are suppressed. Optional trail joins use the
+  normal minimum hold (1.5 s) and reversal hold (2 s), overriding `--trail-join-hold-s`; the far-trail reachability
+  check uses the same hold. Visible strip plans, trail detours toward them, emergency dodges and their timed
+  crossings remain higher priority and may still require rapid lane changes. Existing scoring still chooses
+  between safe adjacent lanes when a move is needed. Off by default; the `model` suffix is `+steady-lanes`.
+  First live check (3 Dec 2026, telemetry `20261203T142003Z`): 46 lane changes, 84 jumps, no hits and all 35
+  encountered strips collected, against 84 lane changes, 78 jumps, no hits and 36/36 strips in the preceding
+  clean run. Both stopped at 1,479 km at 134 s; drafting fell from 17.67 s to 15.27 s. This verifies fewer lane
+  changes in that run, not a speed or drafting gain; the runs are not a controlled same-layout comparison.
 - `--page-diagnostics` (`evaluate.py` with `--telemetry`): save browser timing entries (long tasks, resource timings without query strings, frame gaps over 100 ms) with the telemetry, to see what the page was doing during its stalls. It reads no game state and sends nothing.
 - `--telemetry` (`evaluate.py`): save per-step track captures, lane features, actions, HUD readings and request paths under `logs\telemetry\` for offline review and timing calibration.
 - `--adaptive-heuristic` (`evaluate.py` with `--policy heuristic`): update the heuristic's strip and trail priorities after each run and persist tuner state across invocations.

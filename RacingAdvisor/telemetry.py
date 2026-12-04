@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import time
+from bisect import bisect_right
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -16,6 +18,7 @@ from strategy import LaneView
 from vision_utils import HudState
 
 STATIC_RESOURCES = {"image", "stylesheet", "font", "media", "script", "manifest", "texttrack"}
+CONTROL_KEYS = frozenset(config.KEY_BINDINGS.values())
 
 
 class RunRecorder:
@@ -41,6 +44,8 @@ class RunRecorder:
         self._hud: list[dict] = []
         self._requests: list[dict] = []
         self._events: list[dict] = []
+        self._input_commands: list[tuple[str, float, float, bool]] = []
+        self._inputs: dict[str, Any] | None = None
 
     @property
     def active(self) -> bool:
@@ -57,6 +62,54 @@ class RunRecorder:
     def event(self, name: str) -> None:
         if self.active:
             self._events.append({"t": round(self.elapsed(), 3), "event": name})
+
+    def input_command(self, key: str, start_s: float, end_s: float, completed: bool = True) -> None:
+        """The recorder-clock interval of an automated key command, not proof of an event's origin."""
+        if key not in CONTROL_KEYS:
+            raise ValueError("Unsupported game control key.")
+        if self.active:
+            self._input_commands.append((key, start_s, end_s, completed))
+
+    def record_inputs(self, raw: Mapping[str, Any], offset_s: float, round_trip_s: float) -> None:
+        """Align page control events to captures; overlapping automated commands remain ambiguous."""
+        events = []
+        for event in raw["events"]:
+            key, kind = event["key"], event["type"]
+            if key not in CONTROL_KEYS or kind not in ("keydown", "keyup"):
+                raise ValueError("Unsupported game control event.")
+            when = event["t_ms"] / 1000.0 + offset_s
+            if when < 0:
+                continue
+            overlaps = any(
+                key == command and start - round_trip_s / 2 <= when <= end + round_trip_s / 2
+                for command, start, end, _completed in self._input_commands
+            )
+            after = bisect_right(self._times, when)
+            events.append(
+                {
+                    "t": round(when, 6),
+                    "key": key,
+                    "type": kind,
+                    "repeat": bool(event["repeat"]),
+                    "source": "automation-window" if overlaps else "manual-candidate",
+                    "before_look": after - 1 if after else None,
+                    "after_look": after if after < len(self._times) else None,
+                }
+            )
+        self._inputs = {
+            "status": "truncated" if raw["dropped"] else "recorded",
+            "clock_offset_s": round(offset_s, 6),
+            "clock_round_trip_s": round(round_trip_s, 6),
+            "dropped": raw["dropped"],
+            "commands": [
+                {"key": key, "start": round(start, 6), "end": round(end, 6), "completed": completed}
+                for key, start, end, completed in self._input_commands
+            ],
+            "events": events,
+        }
+
+    def inputs_unavailable(self, reason: str) -> None:
+        self._inputs = {"status": "unavailable", "reason": reason}
 
     def note_request(self, resource_type: str, method: str, url: str) -> None:
         if not self.active or resource_type in STATIC_RESOURCES:
@@ -123,5 +176,7 @@ class RunRecorder:
         }
         if page is not None:
             meta["page"] = page
+        if self._inputs is not None:
+            meta["inputs"] = self._inputs
         base.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
         return base.with_suffix(".npz")

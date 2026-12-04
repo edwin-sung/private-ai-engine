@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from collections import deque
 from dataclasses import replace
@@ -108,6 +109,39 @@ PAGE_DIAGNOSTICS_DUMP_SCRIPT = """
 PAGE_CLOCK_SCRIPT = "() => performance.now()"
 DIAGNOSTICS_FRAME_GAP_MS = 100
 DIAGNOSTICS_CLOCK_SAMPLES = 3
+CONTROL_INPUT_SCRIPT = """
+(() => {
+  if (window.top !== window || location.hostname !== %s || window.__racingInputEvidence) return;
+  const evidence = { events: [], dropped: 0 };
+  window.__racingInputEvidence = evidence;
+  const controls = new Set(%s);
+  const record = event => {
+    if (!event.isTrusted || !controls.has(event.code) || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.target instanceof Element && event.target.closest('input,textarea,[contenteditable]')) return;
+    if (evidence.events.length >= 16384) {
+      evidence.dropped++;
+      return;
+    }
+    evidence.events.push({
+      t_ms: performance.now(), key: event.code, type: event.type, repeat: event.repeat
+    });
+  };
+  window.addEventListener('keydown', record, { capture: true, passive: true });
+  window.addEventListener('keyup', record, { capture: true, passive: true });
+})();
+"""
+CONTROL_INPUT_DUMP_SCRIPT = """
+() => window.__racingInputEvidence && {
+  now: performance.now(),
+  events: window.__racingInputEvidence.events,
+  dropped: window.__racingInputEvidence.dropped,
+}
+"""
+
+
+def control_input_script(host: str) -> str:
+    """Observe only gameplay controls in the game's top page, without intercepting or changing them."""
+    return CONTROL_INPUT_SCRIPT % (json.dumps(host), json.dumps(list(config.KEY_BINDINGS.values())))
 
 
 class AuthenticationRequiredError(RuntimeError):
@@ -324,6 +358,7 @@ class BrowserRacingEnv(gym.Env):
         self._coast: list[tuple[float, float]] = []
         self._coast_hits: int | None = None
         self._diagnostics: dict[str, Any] | None = None
+        self._inputs_captured = False
         self.live_runs_started = 0
         self.last_frame_source: str | None = None
         self.last_lane_view = LaneView.empty()
@@ -377,6 +412,8 @@ class BrowserRacingEnv(gym.Env):
             self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
             if self.page_diagnostics:
                 self._page.add_init_script(page_diagnostics_script(config.GAME_HOST))
+            if self.manual_vault and self.recorder is not None:
+                self._page.add_init_script(control_input_script(config.GAME_HOST))
             if self.recorder is not None:
                 recorder = self.recorder
                 self._page.on("request", lambda r: recorder.note_request(r.resource_type, r.method, r.url))
@@ -446,6 +483,7 @@ class BrowserRacingEnv(gym.Env):
         try:
             if self.recorder is not None:
                 self.recorder.start()
+                self._inputs_captured = False
             self._start_run()
             self._last_action_at = None
             self._last_hit_step = None
@@ -497,7 +535,15 @@ class BrowserRacingEnv(gym.Env):
                 if self.recorder is not None:
                     # When the key actually goes, which a delayed key no longer shows from the step times.
                     self.recorder.event(f"key {ACTION_LABELS[action]}")
-                self._page.keyboard.press(key)
+                recorder = self.recorder if self.manual_vault else None
+                before = recorder.elapsed() if recorder is not None else 0.0
+                completed = False
+                try:
+                    self._page.keyboard.press(key)
+                    completed = True
+                finally:
+                    if recorder is not None:
+                        recorder.input_command(key, before, recorder.elapsed(), completed)
                 pressed = True
                 self._last_action_at = time.perf_counter()
                 self._player_lane.press(action, self._last_action_at, self._landing_after_s())
@@ -695,12 +741,37 @@ class BrowserRacingEnv(gym.Env):
     def _save_telemetry(self, reason: str) -> str | None:
         if self.recorder is None:
             return None
+        self._capture_inputs()
         if self._diagnostics is None:
             self._capture_diagnostics()
         canvas_height = self.last_lane_capture[1] if self.last_lane_capture is not None else None
         path = self.recorder.save(reason, canvas_height, self._diagnostics)
         self._diagnostics = None
         return None if path is None else str(path)
+
+    def _capture_inputs(self) -> None:
+        recorder, page = self.recorder, self._page
+        if not self.manual_vault or recorder is None or not recorder.active or self._inputs_captured:
+            return
+        self._inputs_captured = True
+        failure = None
+        try:
+            if page is None or page.is_closed():
+                failure = "game page closed before capture"
+            else:
+                before = recorder.elapsed()
+                raw = page.evaluate(CONTROL_INPUT_DUMP_SCRIPT)
+                if raw is None:
+                    failure = "game input observer was not installed"
+                else:
+                    samples = [(before, raw["now"] / 1000.0, recorder.elapsed())]
+                    offset_s, round_trip_s = page_clock_offset(samples)
+                    recorder.record_inputs(raw, offset_s, round_trip_s)
+        except PlaywrightError:
+            failure = "browser disconnected during input capture"
+        if failure is not None:
+            recorder.inputs_unavailable(failure)
+            print(f"Manual input evidence unavailable: {failure}.", file=sys.stderr)
 
     def _capture_diagnostics(self) -> None:
         """Take the page's timing entries while its window is still open, for the telemetry of the run."""
@@ -773,6 +844,7 @@ class BrowserRacingEnv(gym.Env):
         return self._state or HudState()
 
     def _close_browser(self) -> None:
+        self._capture_inputs()
         for resource, method in ((self._context, "close"), (self._playwright, "stop")):
             if resource is not None:
                 try:

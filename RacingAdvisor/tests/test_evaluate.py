@@ -263,6 +263,15 @@ class OptionCheckTests(unittest.TestCase):
                 "--ahead-cone-cost, --trail-reach-lanes and --trail-cone-jump require --policy heuristic", message
             )
 
+    def test_hands_steady_lanes_to_the_advisor_only_when_asked_and_rejects_it_for_a_model(self):
+        for flags, expected in (([], False), (["--steady-lanes"], True)):
+            with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
+                self.env_kwargs(*flags)
+            self.assertEqual(advisor_class.call_args.args[0].steady_lanes, expected)
+        code, message = self.refused("model.zip", "--allow-live-runs", "--steady-lanes")
+        self.assertEqual(code, 2)
+        self.assertIn("--steady-lanes requires --policy heuristic", message)
+
     def test_hands_the_escape_options_to_the_advisor_within_bounds_only_when_asked_to(self):
         cases = (
             ([], (None, False, False)),

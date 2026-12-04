@@ -759,6 +759,10 @@ class AdvisorParams:
     # what the jump cleared (by 0.05 s, at 900 km in 061120Z) came over the game hitch there, where the live car
     # jumped the same cone 0.03 s sooner without a hit.
     trail_stay_jump: bool = False
+    # Prefer a safely planned jump in the current lane to an early dodge when no strip needs a switch. Optional
+    # trail joins use the normal hold and reversal protection; unseen strips and cone counts alone cause no move.
+    # Strip plans, necessary dodges and their timed crossings are unchanged.
+    steady_lanes: bool = False
 
 # Mission objective: collect every strip, draft as much as possible, avoid hits.
 MISSION_WEIGHTS = {"strip_pickups": 10.0, "drafting_s": 3.0, "hits": -10.0}
@@ -1151,10 +1155,14 @@ class StrategyAdvisor:
        With cornered_exit, a car cornered behind a rival car hops into a neighbouring lane ahead of a cone there
        at the last look that still can, jumping the cone at least sequence_gap_s after the lane key; a timed jump
        is timed from this look when its key is due within strip_jump_commit_s, if set.
+       With steady_lanes, use the trail-stay jump planner in any lane before an early dodge or two-lane crossing
+       when no strip needs a switch; necessary escapes still use the ordinary rules.
     5. With nothing else to do, move toward the lane where the next strip most likely appears. With
        ahead_cone_cost set, every cone in sight ahead in a lane counts against it whenever lanes are compared, a
        trail is joined where fewest come, and failing all else the car moves to a free neighbour with fewer of
        them that scores switch_margin better, never away from the lane where the next strip most likely appears.
+       With steady_lanes, omit moves for unseen predicted strips or cone counts alone, and optional trail joins
+       use min_hold_s and reversal_hold_s even when trail_join_hold_s is set.
     6. Failing that, vault a rival car as it passes in a neighbouring lane: jump, cross over it in the air and
        back, landing in the car's own lane. Only above vault_min_kmh, never downhill (a jump cuts the downhill
        recharge short) or with a strip in sight (with vault_strip_margin_s set, a strip only rules out the vaults
@@ -1170,6 +1178,10 @@ class StrategyAdvisor:
        the car would dodge is jumped instead if that jump can be timed for such a pass.
     7. Press nothing while a lane change is still under way or the car is in the air, other than a vault's keys.
        With manual_vault, a player sends a vault's keys by hand and the advisor only steers onto strips in the air.
+
+    Never jump while riding a strip, including as a last resort. After full pickup, attempt an immediate jump
+    if the usual lead is unavailable but at least half the rise time remains. Otherwise escape into a clear
+    neighbour when possible; stay grounded rather than clipping the strip even if a hit cannot be avoided.
     """
 
     def __init__(self, params: AdvisorParams = AdvisorParams()) -> None:
@@ -1208,6 +1220,7 @@ class StrategyAdvisor:
         self._trail_exit: tuple[int, int, float, float] | None = None
         self._trail_held: tuple[int, float] | None = None
         self._state: HudState | None = None  # the HUD last read
+        self._current_lane: int | None = None
         self._kmh: float | None = None  # the speed last read off the HUD, which sets how long a jump lasts
         self.press_delay_s = 0.0
         self.key_gap_s: float | None = None
@@ -1287,6 +1300,7 @@ class StrategyAdvisor:
         self._note_strip_times(view, now)
         step_s = self._step_interval(now)
         current = view.player_lane
+        self._current_lane = current
         if current is None:
             return STAY
         crossing = self._cross(current, now, step_s)
@@ -1388,16 +1402,22 @@ class StrategyAdvisor:
         lead = self.obstacles.next_arrival(current, quick_press)
         jump_off = riding and self._short(current) and self._jumpable(current, quick_press)
         if until[current] <= horizon or (jump_off and lead <= horizon):
+            strip_jump_blocked = False
             if detour is not None:
                 return self._move(current, detour, now, wait)
             if jump_off:
                 # Ride the strip to its end and jump the obstacle after it at the last safe moment; a cone before
                 # a strip the car is lined up for is jumped as well.
                 clear = self._strip_clear_at(current, quick_press, quick_press + lead)
-                action = self._jump_after_strip(lead, now, quick, step_s, clear)
-                if action == JUMP and self.press_delay_s < wait:
-                    self.key_gap_s = params.sequence_gap_s
-                return action
+                known_end = not on_strip(view, params) or clear is not None
+                if known_end and (clear is None or clear <= quick_press + lead - params.jump_rise_s / 2 + 1e-9):
+                    action = self._jump_after_strip(lead, now, quick, step_s, clear)
+                    if action == JUMP and self.press_delay_s < wait:
+                        self.key_gap_s = params.sequence_gap_s
+                    return action
+                strip_jump_blocked = True
+                if until[current] > params.lane_change_s + params.strip_dodge_margin_s + step_s:
+                    return STAY
             if hold_jump:
                 # Stay in the trail over the cone; the strip plan switches late from there, in the air or landed.
                 action = self._jump_after_strip(until[current], now, wait, step_s, None)
@@ -1406,9 +1426,9 @@ class StrategyAdvisor:
                 return action
             plan = self._strip_plan(current, lanes, speed, now, start, latest=drafting)
             held = self._trail_held is not None and self._trail_held[0] == current and self._trail_held[1] > now
-            if plan is None and params.trail_stay_jump and not riding and (drafting or held):
-                # Stay in the trail over a cone in it rather than leave before it, landing in the trail or leaving
-                # it in the air before what follows the cone.
+            stay_jump = params.steady_lanes or (params.trail_stay_jump and (drafting or held))
+            if plan is None and stay_jump and not riding:
+                # The same landing and escape checks let steady lanes jump outside a trail as well.
                 stay = self._trail_stay(current, until, now, wait, step_s, scores)
                 if stay is not None:
                     return stay
@@ -1418,7 +1438,8 @@ class StrategyAdvisor:
                 # jumping, which leaves no time for the strip. Otherwise only a jump clears the cone now.
                 if plan is not None and plan[0] < step_s:
                     return self._follow(plan, current, now, wait, step_s, trails)
-                return self._evade(current, until[current], [], until, press, now, wait, step_s, scores)
+                sides = neighbours if strip_jump_blocked else []
+                return self._evade(current, until[current], sides, until, press, now, wait, step_s, scores)
             if self._transit is not None:
                 # The second key of a crossing to the far edge lane follows the first by sequence_gap_s.
                 target = self._transit[0]
@@ -1438,7 +1459,7 @@ class StrategyAdvisor:
             if plan is not None:
                 # Moving onto a strip both clears this obstacle and collects the strip; the plan leaves in time.
                 return self._follow(plan, current, now, wait, step_s, trails)
-            opening = self._opening_vault(current, until, press, now, wait, step_s, scores)
+            opening = None if riding else self._opening_vault(current, until, press, now, wait, step_s, scores)
             if opening is not None:
                 return opening
             if free or later:
@@ -1474,16 +1495,17 @@ class StrategyAdvisor:
             trail = max(trails, key=lambda index: scores[index]) if trails else None
         else:
             trail = max(trails, key=lambda index: max(lanes[index].trail, lanes[index].trail_here)) if trails else None
+        hold = None if params.steady_lanes else params.trail_join_hold_s
         if trail is not None:
-            hold = params.trail_join_hold_s
             if self._may_switch(current, trail, now, hold, reversal=hold is None):
                 return self._move(current, trail, now, wait)
         elif trail_phase:
             # A trail in the far edge lane: step into the middle lane first, to join it from there.
             middle = self._far_trail_step(current, lanes, until, press)
-            hold = params.trail_join_hold_s
             if middle is not None and self._may_switch(current, middle, now, hold, reversal=hold is None):
                 return self._move(current, middle, now, wait)
+        if params.steady_lanes:
+            return self._vault_start(view, state, current, now, wait, step_s)
         # Nothing in sight: move toward where the next strip most likely appears, as strips are seen only ~1.3 s
         # ahead. Not while a trail is on offer, and only into a lane that stays free.
         predicted = self.predicted_strip_lane()
@@ -1681,12 +1703,11 @@ class StrategyAdvisor:
         press: float,
         until: list[float],
     ) -> int | None:
-        """A neighbouring lane whose rival's trail the car can draft on the way to the soonest strip; None if none.
+        """The first step toward a rival's trail to draft on the way to the soonest strip; None if none.
 
-        The car joins it with this look's key only if it is out of its own lane before anything there arrives,
-        the trail lane is clear from when the car is in it until a late switch from it lines the car up for the
-        strip in full, and that gives at least detour_draft_s of drafting. A strip more than trail_reach_lanes lane
-        changes from the trail, or a trail mostly beside the strip, is left alone: the strip comes first.
+        The inbound crossing and the trail remain clear until a late return lines the car up for the whole strip.
+        A two-lane trail uses a planned crossing through the middle lane in both directions. The car must gain
+        at least detour_draft_s of drafting, and the strip must be within trail_reach_lanes of the trail.
         """
         params = self.params
         margin = params.plan_margin_s
@@ -1696,15 +1717,32 @@ class StrategyAdvisor:
         soonest = min(range(len(lanes)), key=lambda index: arrivals[index])
         if arrivals[soonest] > params.strip_reach_s:
             return None
-        entry = press + params.enter_lane_s
         best, most = None, params.detour_draft_s
-        for side in (current - 1, current + 1):
-            if not 0 <= side < len(lanes) or side == soonest or abs(side - soonest) > params.trail_reach_lanes:
+        for side in range(len(lanes)):
+            moves = abs(side - current)
+            if not 1 <= moves <= params.trail_reach_lanes or side == soonest or abs(side - soonest) > params.trail_reach_lanes:
                 continue
             if max(lanes[side].trail, lanes[side].trail_here) < params.trail_hold_level or self._short(side):
                 continue  # no rival car at the head of a trail there
-            plan = self._strip_plan(side, lanes, speed, now, wait + params.key_cooldown_s, latest=True)
+            step = current + (1 if side > current else -1)
+            final = press + (moves - 1) * params.sequence_gap_s
+            if moves > 1 and self.obstacles.blocked(
+                step, press + params.enter_lane_s - margin, final + params.leave_lane_s + margin
+            ):
+                continue
+            entry = final + params.enter_lane_s
+            plan = self._strip_plan(
+                side, lanes, speed, now, wait + (moves - 1) * params.sequence_gap_s + params.key_cooldown_s,
+                latest=True,
+            )
             if plan is None or plan[2] != soonest:
+                continue
+            return_moves = abs(side - soonest)
+            lined_up = (
+                now + plan[0] + params.input_latency_s + (return_moves - 1) * params.sequence_gap_s
+                + params.lane_change_s
+            )
+            if moves > 1 and lined_up > now + arrivals[soonest]:
                 continue
             leave = now + plan[0] + params.input_latency_s + params.leave_lane_s
             if self.obstacles.blocked(side, entry - margin, leave + margin):
@@ -1712,7 +1750,12 @@ class StrategyAdvisor:
             drafting = leave - max(entry, press + until[side] - params.draft_reach_s)
             if drafting >= most:
                 best, most = side, drafting
-        return best
+        if best is None:
+            return None
+        step = current + (1 if best > current else -1)
+        if step != best:
+            self._crossing = (step, best, now + wait + params.sequence_gap_s)
+        return step
 
     def _trail_cone_jump(
         self,
@@ -1954,9 +1997,9 @@ class StrategyAdvisor:
     def _trail_stay(
         self, current: int, until: list[float], now: float, wait: float, step_s: float, scores: list[float]
     ) -> int | None:
-        """With trail_stay_jump, drafting with a cone or debris coming next in the trail and no strip to line up for:
-        jump it with the key reaching the game in the middle of the window of clean jumps (see _hop_jump), or STAY
-        until that key is due; None to leave it to the other rules.
+        """Stay over a cone or debris with no strip to line up for, in a trail with trail_stay_jump or in any lane
+        with steady_lanes: jump with the key reaching the game in the middle of the window of clean jumps (see
+        _hop_jump), or STAY until that key is due; None to leave it to the other rules.
 
         The car lands in the trail if the trail lane is clear from the landing for a last-moment dodge with the rival
         margin to spare and, if something arrives there within early_dodge_s of that, a neighbour is clear for such a
@@ -2160,7 +2203,11 @@ class StrategyAdvisor:
         if params.trail_reach_lanes < 2 or len(lanes) != 3 or current == 1:
             return None
         far, middle = 2 - current, 1
-        hold = params.min_hold_s if params.trail_join_hold_s is None else params.trail_join_hold_s
+        hold = (
+            params.min_hold_s
+            if params.steady_lanes or params.trail_join_hold_s is None
+            else params.trail_join_hold_s
+        )
         stay_s = hold + 2 * params.lane_change_s
         if max(lanes[far].trail, lanes[far].trail_here) < params.trail_hold_level or self._short(far):
             return None  # no rival car at the head of a trail there
@@ -2241,24 +2288,32 @@ class StrategyAdvisor:
         """Jump the obstacle after a strip at the last safe moment, but not before the strip has passed the car.
 
         The key reaches the game strip_jump_lead_s (or `before_s`) before the obstacle, or later if the strip has not
-        passed by then (`clear_at`), but never later than min_jump_lead_s before it. The window is often shorter than
-        a step, so the key is timed within the step through `press_delay_s`; with strip_jump_commit_s, also a key due
-        up to that long after this look's earliest, rather than waiting for a look that may come late.
+        passed by then (`clear_at`). If full pickup leaves less than min_jump_lead_s, attempt the jump at clearance
+        provided at least half the rise time remains; it may still be too late to clear the cone. The window is
+        often shorter than a step, so the key is timed within the step through `press_delay_s`; with
+        strip_jump_commit_s, also a key due up to that long after this look's earliest, rather than waiting for
+        a look that may come late. An impossible window returns STAY rather than clipping the strip.
         """
         params = self.params
         if lead < params.jump_rise_s / 2:
             return STAY  # far too late to leave the ground; a jump now would only break the chain
         # Seconds after the earliest possible key.
-        target = lead - (params.strip_jump_lead_s if before_s is None else before_s)
+        target = min(
+            lead - (params.strip_jump_lead_s if before_s is None else before_s), lead - params.min_jump_lead_s
+        )
         if clear_at is not None:
             target = max(target, clear_at - (now + wait + params.input_latency_s))
-        # A strip ending too close to the obstacle is clipped rather than the obstacle hit.
-        target = min(target, lead - params.min_jump_lead_s)
+            if target > lead - params.jump_rise_s / 2 + 1e-9:
+                self.note = "strip hold: jump blocked"
+                return STAY
         commit = params.strip_jump_commit_s
         if target >= 1.5 * step_s and (commit is None or target >= commit):
             return STAY  # a later look still makes it
         self.press_delay_s = wait + max(0.0, target)
-        return self._jump(now, self.press_delay_s)
+        action = self._jump(now, self.press_delay_s)
+        if action == JUMP and clear_at is not None and target > lead - params.min_jump_lead_s + 1e-9:
+            self.note = "post-strip jump: tight gap"
+        return action
 
     def _step_interval(self, now: float) -> float:
         if self._last_act_at is not None and 0.03 <= now - self._last_act_at <= 0.5:
@@ -2447,6 +2502,15 @@ class StrategyAdvisor:
             # Lane keys are taken once the car has landed, but a jump key only once the game re-arms the jump.
             wait = self._last_jump_at + rejump - now
             self.press_delay_s = max(self.press_delay_s, wait)
+        current = self._current_lane
+        if current is not None:
+            # Emergency jumps obey strip priority too; an unmeasured strip end is not clearance.
+            reach = now + wait + self.params.input_latency_s
+            clear = self._strip_clear_at(current, now, reach + 1e-9)
+            beside = current < len(self._strip_beside) and self._strip_beside[current]
+            if (clear is not None and clear > reach + 1e-9) or (beside and clear is None):
+                self.note = "strip hold: jump blocked"
+                return STAY
         self._last_key_at = self._last_jump_at = now + wait
         return JUMP
 
@@ -2548,10 +2612,12 @@ class StrategyAdvisor:
             self.note = f"vault {rival} {clears - latency - jump:+.2f} manual"
             self.press_delay_s = jump - now
             return self._jump(now, jump - now)
-        self._vault = (current, rival, jump, 0, jump + params.vault_return_s, None)
-        self.note = f"vault {rival} {clears - latency - jump:+.2f}"
         self.press_delay_s = jump - now
-        return self._jump(now, jump - now)
+        action = self._jump(now, jump - now)
+        if action == JUMP:
+            self._vault = (current, rival, jump, 0, jump + params.vault_return_s, None)
+            self.note = f"vault {rival} {clears - latency - jump:+.2f}"
+        return action
 
     def _side_vault(
         self, view: LaneView, state: HudState | None, current: int, now: float, wait: float, start: float, step_s: float

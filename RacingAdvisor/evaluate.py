@@ -301,6 +301,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--steady-lanes",
+        action="store_true",
+        help=(
+            "Heuristic only: prefer safe jumps in the current lane to early obstacle dodges, suppress moves for "
+            "cone counts or unseen predicted strips alone, and use normal trail-join holds even with "
+            "--trail-join-hold-s. Visible strip plans and necessary escapes still take priority."
+        ),
+    )
+    parser.add_argument(
         "--page-diagnostics",
         action="store_true",
         help=(
@@ -494,6 +503,9 @@ def main() -> int:
             "--ahead-cone-cost, --trail-reach-lanes and --trail-cone-jump require --policy heuristic.", file=sys.stderr
         )
         return 2
+    if args.steady_lanes and args.policy != "heuristic":
+        print("--steady-lanes requires --policy heuristic.", file=sys.stderr)
+        return 2
     escape_flags = (args.strip_jump_commit_s, args.cornered_exit, args.trail_stay_jump)
     escape_set = args.strip_jump_commit_s is not None or args.cornered_exit or args.trail_stay_jump
     if escape_set and args.policy != "heuristic":
@@ -515,6 +527,8 @@ def main() -> int:
         load_advisor_params(adaptive_log, args.adaptive_heuristic or args.tuned_heuristic), *trail_flags
     )
     params = with_jump_timing(params, args.ground_long_px)
+    if args.steady_lanes:
+        params = replace(params, steady_lanes=True)
     params = with_vault_strips(params, args.vault_strip_margin_s)
     params = with_side_options(params, *side_flags)
     params = with_lane_options(params, *lane_flags)
@@ -550,6 +564,8 @@ def main() -> int:
         policy_name += "+cornered-exit"
     if params.trail_stay_jump:
         policy_name += "+trail-stay-jump"
+    if params.steady_lanes:
+        policy_name += "+steady-lanes"
     env = BrowserRacingEnv(
         allow_live_runs=True,
         max_live_runs=args.runs,
