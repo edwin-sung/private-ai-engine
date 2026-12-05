@@ -696,6 +696,16 @@ class AdvisorTests(unittest.TestCase):
         second = [CLEAR, lane(obstacle=(1.0, 0.0, 0.0), gap=40), lane(obstacle=(1.0, 0.0, 0.0), gap=60)]
         self.assertEqual(advisor.act(view(second, scroll=GAME_SCROLL), None, now=1.125), JUMP)
 
+    def test_keeps_an_obstacle_passing_out_of_sight_through_a_freeze_of_the_game(self):
+        # As above, but the game froze between the looks (run 223510Z at 119.5 s: 0.79 s went by and the HUD's run
+        # time moved 0.12 s): the cone has moved on only as far as the game has, not as far as the clock.
+        advisor = StrategyAdvisor()
+        first = [lane(gap=30), lane(obstacle=(0.0, 1.0, 0.0), gap=100), lane(obstacle=(0.0, 1.0, 0.0), gap=110)]
+        self.assertEqual(advisor.act(view(first, scroll=GAME_SCROLL), HudState(run_time_s=50.0), now=1.0), STAY)
+
+        second = [CLEAR, lane(obstacle=(1.0, 0.0, 0.0), gap=40), lane(obstacle=(1.0, 0.0, 0.0), gap=60)]
+        self.assertEqual(advisor.act(view(second, scroll=GAME_SCROLL), HudState(run_time_s=50.125), now=1.9), JUMP)
+
     def test_rides_a_strip_to_its_end_and_jumps_what_follows_at_the_last_safe_moment(self):
         def riding(gap):
             return [lane(strip=(0.0, 1.0, 1.0)), lane(strip_here=1.0, obstacle=(1.0, 0.0, 0.0), gap=gap), CLEAR]
@@ -794,6 +804,36 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual(action, JUMP)
         params = advisor.params
         self.assertAlmostEqual(advisor.press_delay_s + params.input_latency_s, 67 / 176 - params.strip_jump_lead_s, places=3)
+
+    # Run 203437Z: looks at the first strip (time, scroll, gap, length) while the car speeds up from the start.
+    OPENING_STRIP_LOOKS = (
+        (2.48, 25, 213, 4), (2.61, 25, 207, 10), (2.73, 25, 200, 17), (2.85, 25, 194, 18), (2.98, 34, 187, 18),
+        (3.10, 34, 180, 17), (3.22, 34, 172, 18), (3.34, 40, 165, 18), (3.45, 51, 157, 18), (3.57, 51, 150, 18),
+        (3.70, 53, 142, 18), (3.82, 56, 133, 19), (3.95, 60, 124, 18), (4.07, 60, 116, 18), (4.19, 64, 107, 18),
+        (4.31, 64, 98, 18), (4.43, 65, 88, 18), (4.55, 66, 79, 18), (4.67, 72, 70, 17), (4.79, 72, 61, 17),
+        (4.92, 74, 50, 18), (5.04, 76, 40, 17), (5.15, 77, 30, 17), (5.27, 76, 20, 18), (5.39, 77, 10, 18),
+    )
+
+    def test_keeps_one_strip_in_mind_while_the_car_speeds_up_towards_it(self):
+        # Each faster scroll reading predicts the strip earlier; the earlier predictions are not further strips.
+        advisor = StrategyAdvisor()
+        for now, scroll, gap, length in self.OPENING_STRIP_LOOKS:
+            road = view([CLEAR, CLEAR, lane(strip=(1.0, 0.0, 0.0), strip_gap=gap, strip_length=length)], scroll=scroll)
+            advisor._note_strip_times(road, now)
+
+        self.assertEqual(len(advisor._strip_times[2]), 1)
+        self.assertAlmostEqual(advisor._strip_times[2][0][1], 5.39 + 28 / 77, places=3)
+
+    def test_rides_a_slow_strip_for_longer_before_leaving_it(self):
+        # Run 203437Z: at 77-85 px/s a key 0.1 s after the strip's end passed the front of the car clipped it.
+        params = AdvisorParams()
+        advisor = StrategyAdvisor(params)
+        for now, scroll, gap, length in self.OPENING_STRIP_LOOKS:
+            road = view([CLEAR, CLEAR, lane(strip=(1.0, 0.0, 0.0), strip_gap=gap, strip_length=length)], scroll=scroll)
+            advisor._note_strip_times(road, now)
+        end = 5.39 + 28 / 77
+
+        self.assertGreaterEqual(advisor._strip_clear_at(2, 5.79, 5.79), end + params.strip_clear_px / 77 - 1e-9)
 
     def test_escapes_a_strip_rather_than_jumping_before_its_end_for_a_cone_too_close_behind(self):
         # Run 025351Z: the next cone arrives 0.05 s after the strip ends, less than the full-strip clearance
@@ -1331,13 +1371,15 @@ class AdvisorTests(unittest.TestCase):
             ahead = [lane(strip=(1.0, 0.0, 0.0), strip_gap=gap, strip_length=20), CLEAR, CLEAR]
             self.assertEqual(advisor.act(view(ahead, player=0), None, now=now), STAY)
 
-        # Its end passes the car at 10.4 s, so no key may reach the game before 10.5 s.
+        # Its end passes the car at 10.4 s and at 100 px/s takes strip_clear_px longer to clear it: no key may
+        # reach the game before 10.56 s.
         def next_strip(gap):
             return view([CLEAR, lane(strip=(0.0, 1.0, 0.0), strip_gap=gap), CLEAR], player=0)
 
         self.assertEqual(advisor.act(next_strip(80), None, now=10.3), STAY)
-        self.assertEqual(advisor.act(next_strip(70), None, now=10.4), MOVE_DOWN)
-        self.assertGreaterEqual(10.4 + advisor.press_delay_s + advisor.params.input_latency_s, 10.5 - 1e-9)
+        self.assertEqual(advisor.act(next_strip(60), None, now=10.5), MOVE_DOWN)
+        clear = 10.4 + advisor.params.strip_clear_px / SCROLL
+        self.assertGreaterEqual(10.5 + advisor.press_delay_s + advisor.params.input_latency_s, clear - 1e-9)
 
     def test_does_not_reverse_a_trail_move_straight_away(self):
         advisor = StrategyAdvisor()
@@ -1515,6 +1557,133 @@ class AdvisorTests(unittest.TestCase):
         self.assertLessEqual(keys[3][1] + params.input_latency_s + params.lane_change_s, strip_at)
         self.assertGreaterEqual(keys[2][1] - keys[1][1], params.detour_draft_s)
 
+    def test_detours_to_a_cone_blocked_trail_and_returns_for_the_full_strip(self):
+        params = AdvisorParams(
+            steady_lanes=True, manual_vault=True, trail_reach_lanes=2,
+            trail_late_switch_s=0.02, trail_rival_margin_s=0.05, trail_cone_jump=True,
+        )
+        strip_at, cone_at, rival_at = 2.8, 1.8, 3.8
+        for trail_lane in (1, 2):
+            with self.subTest(trail_lane=trail_lane):
+                advisor = StrategyAdvisor(params)
+                keys, player = [], 0
+                for tick in range(19):
+                    now = 1.0 + tick * 0.1
+                    strip = lane(strip=(1.0, 0.0, 0.0), strip_gap=GAME_SCROLL * (strip_at - now), strip_length=17)
+                    ahead = [(0.8 * GAME_SCROLL * (rival_at - now), 28)]
+                    if GAME_SCROLL * (cone_at - now) >= 20:
+                        ahead.insert(0, (GAME_SCROLL * (cone_at - now), 7))
+                    trail = lane(
+                        trail=1.0, trail_here=1.0, gap=ahead[0][0], length=ahead[0][1],
+                        behind=tuple(ahead[1:]),
+                    )
+                    lanes = [strip, CLEAR, CLEAR]
+                    lanes[trail_lane] = trail
+                    state = HudState(distance_km=100.0, route_km=1480.0, velocity_kmh=360.0, drafting=player == trail_lane)
+                    action = advisor.act(view(lanes, player=player, scroll=GAME_SCROLL), state, now)
+                    if action != STAY:
+                        keys.append((action, send_time(advisor, keys, now), advisor.note))
+                        player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+
+                self.assertEqual(
+                    [key for key, _, _ in keys],
+                    [MOVE_DOWN] * trail_lane + [JUMP] + [MOVE_UP] * trail_lane,
+                )
+                self.assertAlmostEqual(keys[0][1], 1.0)
+                jump = keys[trail_lane][1] + params.input_latency_s
+                self.assertGreaterEqual(cone_at - jump, params.min_jump_lead_s)
+                lined_up = keys[-1][1] + params.input_latency_s + params.lane_change_s
+                self.assertLessEqual(lined_up, strip_at)
+                self.assertGreaterEqual(lined_up, strip_at - 0.1)
+
+    def test_cone_trail_detour_requires_a_safe_jump_and_full_strip_return(self):
+        params = AdvisorParams(
+            steady_lanes=True, manual_vault=True, trail_reach_lanes=2,
+            trail_late_switch_s=0.02, trail_rival_margin_s=0.05, trail_cone_jump=True,
+        )
+        state = HudState(distance_km=100.0, route_km=1480.0, velocity_kmh=360.0)
+        strip = lane(strip=(1.0, 0.0, 0.0), strip_gap=288, strip_length=17)
+        trail = lane(trail=1.0, trail_here=1.0, gap=128, length=7, behind=((358.4, 28),))
+        cases = (
+            (replace(params, trail_cone_jump=False), [strip, CLEAR, trail]),
+            (params, [strip, lane(gap=24, length=7), trail]),
+            (params, [strip, CLEAR, lane(trail=1.0, trail_here=1.0, gap=64, length=7, behind=((358.4, 28),))]),
+            (params, [lane(strip_gap=176, strip_length=17), CLEAR, trail]),
+            (params, [strip, CLEAR, replace(trail, strip_here=1.0)]),
+            (
+                replace(params, trail_rival_margin_s=0.15),
+                [strip, CLEAR, replace(trail, obstacles=((128, 7), (130, 28)))],
+            ),
+        )
+        for case_params, lanes in cases:
+            with self.subTest(lanes=lanes, enabled=case_params.trail_cone_jump):
+                advisor = StrategyAdvisor(case_params)
+                road = view(lanes, player=0, scroll=GAME_SCROLL)
+                advisor.obstacles.update(road, 1.0)
+                advisor._note_strip_times(road, 1.0)
+                advisor._kmh = state.velocity_kmh
+                press = 1.0 + case_params.input_latency_s
+                until = [advisor.obstacles.until(index, press) for index in range(3)]
+                self.assertIsNone(advisor._trail_detour(0, road.lanes, road.scroll_px_s, 1.0, 0.0, press, until))
+
+    def test_joins_a_cone_blocked_trail_before_any_strip_is_visible(self):
+        params = AdvisorParams(
+            steady_lanes=True, manual_vault=True, trail_reach_lanes=2,
+            trail_rival_margin_s=0.05, trail_cone_jump=True, trail_stay_jump=True,
+        )
+        for trail_lane in (1, 2):
+            with self.subTest(trail_lane=trail_lane):
+                advisor = StrategyAdvisor(params)
+                keys, player = [], 0
+                for tick in range(10):
+                    now = 1.0 + tick * 0.1
+                    ahead = [(0.8 * GAME_SCROLL * (3.4 - now), 28)]
+                    if GAME_SCROLL * (1.8 - now) >= 20:
+                        ahead.insert(0, (GAME_SCROLL * (1.8 - now), 7))
+                    trail = lane(
+                        trail=1.0, trail_here=1.0, gap=ahead[0][0], length=ahead[0][1],
+                        behind=tuple(ahead[1:]),
+                    )
+                    lanes = [CLEAR, CLEAR, CLEAR]
+                    lanes[trail_lane] = trail
+                    state = HudState(distance_km=100.0, route_km=1480.0, velocity_kmh=360.0, drafting=player == trail_lane)
+                    action = advisor.act(view(lanes, player=player, scroll=GAME_SCROLL), state, now)
+                    if action != STAY:
+                        keys.append((action, send_time(advisor, keys, now)))
+                        player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+
+                self.assertEqual([key for key, _ in keys], [MOVE_DOWN] * trail_lane + [JUMP])
+                self.assertAlmostEqual(keys[0][1], 1.0)
+                if trail_lane == 2:
+                    self.assertAlmostEqual(keys[1][1] - keys[0][1], params.sequence_gap_s)
+
+    def test_cone_trail_entry_requires_a_clear_crossing_and_safe_jump(self):
+        params = AdvisorParams(steady_lanes=True, manual_vault=True, trail_reach_lanes=2, trail_stay_jump=True)
+        state = HudState(distance_km=100.0, route_km=1480.0, velocity_kmh=360.0)
+        trail = lane(trail=1.0, trail_here=1.0, gap=128, length=7, behind=((307, 28),))
+        cases = (
+            [CLEAR, lane(gap=24, length=7), trail],
+            [CLEAR, CLEAR, replace(trail, obstacle_gap=48, obstacles=((48, 7), (307, 28)))],
+            [CLEAR, CLEAR, replace(trail, strip_here=1.0)],
+            [
+                lane(gap=176, length=7),
+                replace(trail, obstacles=((128, 7), (150, 28))),
+                lane(gap=176, length=7),
+            ],
+        )
+        for lanes in cases:
+            with self.subTest(lanes=lanes):
+                advisor = StrategyAdvisor(params)
+                road = view(lanes, player=0, scroll=GAME_SCROLL)
+                advisor.obstacles.update(road, 1.0)
+                advisor._note_strip_times(road, 1.0)
+                advisor._state = state
+                advisor._kmh = state.velocity_kmh
+                press = 1.0 + params.input_latency_s
+                self.assertIsNone(
+                    advisor._trail_cone_entry(0, road.lanes, road.scroll_px_s, 1.0, 0.0, press, 0.1, [0.0] * 3)
+                )
+
     def test_far_trail_detour_rejects_blocked_crossings_and_insufficient_time(self):
         params = AdvisorParams(
             steady_lanes=True, manual_vault=True, trail_reach_lanes=2,
@@ -1577,6 +1746,129 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual([action for action, *_ in keys(params, strip_at=2.0)], [MOVE_UP])
         # A strip to line up for still comes before staying in the trail over the cone.
         self.assertEqual(keys(AdvisorParams(trail_stay_jump=True), strip_at=2.4), early)
+
+    def test_jumps_a_cone_then_leaves_the_trail_in_air_before_a_close_rival_and_strip(self):
+        params = AdvisorParams(
+            trail_cone_jump=True, trail_rival_margin_s=0.05, trail_late_switch_s=0.02,
+            manual_vault=True, steady_lanes=True,
+        )
+        cone_at, rival_at, strip_at = 1.6, 2.08, 2.24
+        advisor = StrategyAdvisor(params)
+        keys, player = [], 1
+        for tick in range(13):
+            now = 1.0 + tick * 0.1
+            ahead = [(0.8 * GAME_SCROLL * (rival_at - now), 28)]
+            if GAME_SCROLL * (cone_at - now) >= 20:
+                ahead.insert(0, (GAME_SCROLL * (cone_at - now), 7))
+            trail = lane(
+                trail=1.0, trail_here=1.0, gap=ahead[0][0], length=ahead[0][1],
+                behind=tuple(ahead[1:]),
+            )
+            strip = lane(strip_gap=GAME_SCROLL * (strip_at - now), strip_length=17) if now <= strip_at else CLEAR
+            state = HudState(distance_km=100.0, route_km=1480.0, velocity_kmh=400.0, drafting=player == 1)
+            action = advisor.act(view([strip, trail, CLEAR], player=player, scroll=GAME_SCROLL), state, now)
+            if action != STAY:
+                keys.append((action, send_time(advisor, keys, now), advisor.note))
+                player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+
+        self.assertEqual([key for key, _, _ in keys], [JUMP, MOVE_UP])
+        jump, move = keys
+        self.assertGreaterEqual(move[1] - jump[1], params.sequence_gap_s - 1e-9)
+        self.assertLess(move[1], jump[1] + air_time_s(params, 400.0))
+        self.assertLessEqual(
+            move[1] + params.input_latency_s + params.leave_lane_s + params.plan_margin_s + params.trail_rival_margin_s,
+            rival_at + 1e-9,
+        )
+        self.assertLess(jump[1] + air_time_s(params, 400.0), strip_at)
+        self.assertLessEqual(move[1] + params.input_latency_s + params.lane_change_s, strip_at)
+
+    def test_air_strip_plan_accepts_one_or_two_frames_after_landing_but_not_at_landing(self):
+        params = AdvisorParams()
+        advisor = StrategyAdvisor(params)
+        advisor._kmh = 400.0
+        advisor._last_jump_at = 1.0
+        land = 1.0 + air_time_s(params, 400.0)
+        for gap, expected in ((-0.01, False), (0.0, False), (0.003, True), (1 / 60, True), (2 / 60, True)):
+            with self.subTest(gap=gap):
+                now = 1.0
+                strip = lane(strip_gap=GAME_SCROLL * (land + gap - now), strip_length=17)
+                road = view([strip, CLEAR, CLEAR], player=1, scroll=GAME_SCROLL)
+                advisor.obstacles.update(road, now)
+                plan = advisor._strip_plan(1, road.lanes, road.scroll_px_s, now, params.sequence_gap_s, latest=True, air=True)
+                self.assertEqual(plan is not None, expected)
+
+    def test_trail_jump_and_fast_return_land_just_before_the_strip(self):
+        params = AdvisorParams(
+            trail_cone_jump=True, trail_rival_margin_s=0.05, trail_late_switch_s=0.005,
+            manual_vault=True, steady_lanes=True, trail_reach_lanes=2,
+        )
+        for trail_lane, kmh in ((1, 400.0), (2, 350.0)):
+            for gap in (0.003, 0.02, -0.003):
+                with self.subTest(trail_lane=trail_lane, gap=gap):
+                    cone_at, rival_at = 1.6, 2.08
+                    strip_at = 1.46 + air_time_s(params, kmh) + gap
+                    advisor = StrategyAdvisor(params)
+                    keys, player = [], trail_lane
+                    for tick in range(13):
+                        now = 1.0 + tick * 0.1
+                        ahead = [(0.8 * GAME_SCROLL * (rival_at - now), 28)]
+                        if GAME_SCROLL * (cone_at - now) >= 20:
+                            ahead.insert(0, (GAME_SCROLL * (cone_at - now), 7))
+                        trail = lane(
+                            trail=1.0, trail_here=1.0, gap=ahead[0][0], length=ahead[0][1],
+                            behind=tuple(ahead[1:]),
+                        )
+                        strip = lane(strip_gap=GAME_SCROLL * (strip_at - now), strip_length=17) if now <= strip_at else CLEAR
+                        lanes = [strip, CLEAR, CLEAR]
+                        lanes[trail_lane] = trail
+                        state = HudState(distance_km=100.0, route_km=1480.0, velocity_kmh=kmh, drafting=player == trail_lane)
+                        action = advisor.act(view(lanes, player=player, scroll=GAME_SCROLL), state, now)
+                        if action != STAY:
+                            keys.append((action, send_time(advisor, keys, now)))
+                            player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+
+                    if gap < 0:
+                        self.assertNotIn(JUMP, [key for key, _ in keys])
+                        continue
+                    self.assertEqual([key for key, _ in keys], [JUMP] + [MOVE_UP] * trail_lane)
+                    jump, first_move, final_move = keys[0][1], keys[1][1], keys[-1][1]
+                    self.assertAlmostEqual(strip_at - (jump + air_time_s(params, kmh)), gap)
+                    self.assertLessEqual(
+                        first_move + params.input_latency_s + params.leave_lane_s
+                        + params.plan_margin_s + params.trail_rival_margin_s,
+                        rival_at + 1e-9,
+                    )
+                    self.assertAlmostEqual(
+                        strip_at - (final_move + params.input_latency_s + params.lane_change_s),
+                        params.trail_late_switch_s, delta=0.001,
+                    )
+                    if trail_lane == 2:
+                        self.assertAlmostEqual(final_move - first_move, params.sequence_gap_s)
+
+    def test_leaves_a_clear_trail_for_a_strip_just_before_it_arrives(self):
+        params = AdvisorParams(trail_reach_lanes=2, trail_late_switch_s=0.005, manual_vault=True)
+        strip_at, rival_at = 2.2, 4.0
+        for trail_lane in (1, 2):
+            with self.subTest(trail_lane=trail_lane):
+                advisor = StrategyAdvisor(params)
+                keys, player = [], trail_lane
+                for tick in range(13):
+                    now = 1.0 + tick * 0.1
+                    strip = lane(strip_gap=GAME_SCROLL * (strip_at - now), strip_length=17)
+                    trail = lane(trail=1.0, trail_here=1.0, gap=0.8 * GAME_SCROLL * (rival_at - now), length=28)
+                    lanes = [strip, CLEAR, CLEAR]
+                    lanes[trail_lane] = trail
+                    state = HudState(distance_km=100.0, route_km=1480.0, drafting=player == trail_lane)
+                    action = advisor.act(view(lanes, player=player, scroll=GAME_SCROLL), state, now)
+                    if action != STAY:
+                        keys.append((action, send_time(advisor, keys, now)))
+                        player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+
+                self.assertEqual([key for key, _ in keys], [MOVE_UP] * trail_lane)
+                lined_up = keys[-1][1] + params.input_latency_s + params.lane_change_s
+                self.assertAlmostEqual(strip_at - lined_up, params.trail_late_switch_s, delta=0.001)
+                if trail_lane == 2:
+                    self.assertAlmostEqual(keys[1][1] - keys[0][1], params.sequence_gap_s)
 
     def test_stays_in_a_trail_over_a_cone_in_it_and_lands_there_given_a_trail_stay_jump(self):
         params = AdvisorParams(trail_stay_jump=True)
@@ -1760,6 +2052,44 @@ class VaultTests(unittest.TestCase):
 
         return extra
 
+    def test_post_strip_vault_requires_pickup_and_a_safe_measured_adjacent_rival(self):
+        def drive(enabled, pickup=True, blocked=False, strip=False, side=0):
+            advisor = StrategyAdvisor(AdvisorParams(strip_vault=enabled, vault=False, ground_long_px=34))
+            player, keys = 1, []
+            for tick in range(16):
+                now = tick * 0.125
+                gap = self.RIVAL_PX_S * (1.22 - now)
+                rival = lane(obstacle=(1, 0, 0), gap=gap, length=28) if gap >= 25 else CLEAR
+                lanes = [CLEAR, CLEAR, CLEAR]
+                lanes[side] = rival
+                if blocked:
+                    lanes[1] = lane(obstacle=(1, 0, 0), gap=80, length=28)
+                if strip:
+                    lanes[1] = replace(lanes[1], strip_here=1.0)
+                state = self.hud(chain=int(pickup and now >= 1.0))
+                action = advisor.act(view(lanes, player=player, scroll=GAME_SCROLL), state, now)
+                if action != STAY:
+                    sent = send_time(advisor, [(key[0], key[1]) for key in keys], now)
+                    keys.append((action, sent, advisor.note, advisor.key_gap_s))
+                    player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+            return keys
+
+        for side, moves in ((0, [MOVE_UP, MOVE_DOWN]), (2, [MOVE_DOWN, MOVE_UP])):
+            with self.subTest(side=side):
+                keys = drive(True, side=side)
+                self.assertEqual([key[0] for key in keys[:3]], [JUMP, *moves])
+                self.assertEqual(keys[0][2], f"strip vault {side}")
+                self.assertEqual(keys[2][3], config.MIN_KEY_GAP_MS / 1000.0)
+                self.assertLessEqual(keys[2][1] - keys[1][1], 0.125 + 1e-9)
+        for keys in (drive(False), drive(True, pickup=False), drive(True, blocked=True), drive(True, strip=True)):
+            self.assertFalse(any(note and note.startswith("strip vault") for _, _, note, _ in keys))
+
+        advisor = StrategyAdvisor(AdvisorParams(strip_vault=True, vault=False))
+        advisor.act(view([CLEAR] * 3, player=1, scroll=GAME_SCROLL), self.hud(chain=0), 0.875)
+        rival = lane(obstacle=(1, 0, 0), gap=25, length=28)
+        advisor.act(view([rival, CLEAR, CLEAR], player=1, scroll=GAME_SCROLL), self.hud(chain=1), 1.0)
+        self.assertIsNone(advisor._vault)
+
     def test_vaults_a_rival_car_passing_in_a_neighbouring_lane_and_lands_back_in_its_own(self):
         params = AdvisorParams()
         keys, gaps, clears = self.drive()
@@ -1926,6 +2256,24 @@ class VaultTests(unittest.TestCase):
                 self.assertEqual(actions[:1], [JUMP])
                 self.assertEqual(actions[:3] == [JUMP, MOVE_UP, MOVE_DOWN], vaults)
 
+    def test_an_air_vault_landing_far_lands_in_whichever_lane_has_its_next_obstacle_further_away(self):
+        # As above: the jump key goes out at 2.125 s for cones at 2.3 s; the car lands at about 2.69 s, past the rival.
+        cases = {
+            "own lane's next cone sooner: stays over the rival": ({1: [2.3, 3.3], 2: [2.3]}, True, False),
+            "own lane's next cone too soon to land in: stays": ({1: [2.3, 3.0], 2: [2.3]}, True, False),
+            "rival's lane's next cone sooner: back": ({0: [3.2], 1: [2.3, 3.3], 2: [2.3]}, True, True),
+            "unset: back": ({1: [2.3, 3.3], 2: [2.3]}, False, True),
+        }
+        for name, (chains, land_far, back) in cases.items():
+            with self.subTest(name):
+                keys, _, _ = self.drive(
+                    extra=self.cone_chains(chains), params=AdvisorParams(vault_land_far=land_far)
+                )
+                actions = [action for action, _ in keys]
+
+                self.assertEqual(actions[:2], [JUMP, MOVE_UP])
+                self.assertEqual(actions[:3] == [JUMP, MOVE_UP, MOVE_DOWN], back)
+
     def test_an_air_vault_leaves_a_strip_it_would_cost_to_the_car_steering_onto_it_from_the_air(self):
         # The key back goes out at about 2.53 s, and the next key no sooner than a key cooldown later.
         cones = self.cones_ahead([1, 2], 2.3)
@@ -2090,6 +2438,133 @@ class VaultTests(unittest.TestCase):
                     lined_up = move + side.input_latency_s + side.lane_change_s
                     self.assertLessEqual(lined_up, 3.0 - side.strip_late_switch_s)
                     self.assertGreater(move, jump + air_time_s(side, 418.0))
+
+    def test_air_trail_drafts_the_second_rival_of_a_pair_and_hops_out_to_vault_it(self):
+        # From the ferry on: a strip level with the first rival car of a pair took the car two lanes from their lane,
+        # and a cone after the strip makes it jump. The trail of the second rival, which comes level with a cone in
+        # both other lanes, lies empty beside it.
+        def keys_for(params, middle_cone):
+            advisor, keys, player = StrategyAdvisor(params), [], 1
+            chains = self.cone_chains({1: [2.3, middle_cone], 2: [2.45, 3.12]})
+            strip = self.strip_ahead(1, 1.4, seen_from=1.0, length=110.0)
+            for tick in range(24):
+                now = 1.5 + 0.125 * tick
+                gap = self.RIVAL_PX_S * (3.1 - now)
+                rival = lane(trail=1.0 if gap > -30 else 0.0)
+                if 25 <= gap <= 216:
+                    rival = replace(lane(obstacle=(1.0, 0.0, 0.0), gap=gap, length=28, trail=1.0), obstacles=((gap, 28.0),))
+                if -40 < gap < 60:
+                    rival = replace(rival, trail_here=1.0)
+                lanes = strip(now, chains(now, [rival, CLEAR, CLEAR]))
+                action = advisor.act(view(lanes, player=player, scroll=GAME_SCROLL), self.hud(), now)
+                if action != STAY:
+                    keys.append((action, player, advisor.note))
+                    player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+            return keys
+
+        live = dict(
+            trail_late_switch_s=0.005, trail_rival_margin_s=0.05, ahead_cone_cost=0.5, strip_jump_commit_s=0.3,
+            ground_long_px=34, steady_lanes=True, side_vault_s=0.06, trail_join_hold_s=0.6, opening_vault_s=14,
+            trail_reach_lanes=2, trail_cone_jump=True, cornered_exit=True, trail_stay_jump=True, vault_land_far=True,
+        )
+        cases = {
+            "unset": (AdvisorParams(**live), 3.12, [JUMP, JUMP, MOVE_UP, MOVE_DOWN]),
+            "set": (AdvisorParams(**live, air_trail=True), 3.12, [JUMP, MOVE_UP, MOVE_DOWN, JUMP]),
+            # No way out of the trail lane before the rival: the cone beside it comes too soon to hop and jump from
+            # the first look after the landing.
+            "set, no hop out": (AdvisorParams(**live, air_trail=True), 2.95, [JUMP, JUMP]),
+        }
+        for name, (params, middle_cone, expected) in cases.items():
+            with self.subTest(name):
+                keys = keys_for(bound_advisor_params(params), middle_cone)
+                actions = [action for action, _, _ in keys]
+
+                self.assertFalse(any(action == JUMP and player == 0 for action, player, _ in keys))
+                self.assertEqual(actions, expected)
+                if name == "set":
+                    self.assertTrue(keys[1][2].startswith("air trail 0"))
+                    self.assertEqual([note for _, _, note in keys[2:]], ["hop exit", "hop jump"])
+
+    def test_joined_trail_jump_exits_before_the_rival_only_with_a_clear_lane_and_no_strip(self):
+        def drive(enabled, blocked=False, strip=False, after_strip=True):
+            advisor = StrategyAdvisor(AdvisorParams(
+                cornered_exit=True, trail_jump_exit=enabled, ground_long_px=34,
+                trail_rival_margin_s=0.05, vault=False,
+            ))
+            advisor._air_trailed = (1, 2.5)
+            advisor._air_trail_after_strip = after_strip
+            player, keys = 1, []
+            for tick in range(25):
+                now = tick * 0.125
+                gap = self.RIVAL_PX_S * (2.5 - now)
+                rival = lane(obstacle=(1, 0, 0), trail=1, trail_here=1, gap=gap, length=28) if gap >= 25 else lane(trail_here=1)
+                side = lane(obstacle=(1, 0, 0), obstacle_here=1, gap=0, length=28) if blocked else CLEAR
+                if strip:
+                    rival = replace(rival, strip_here=1)
+                action = advisor.act(view([side, rival, side], player=player, scroll=GAME_SCROLL), self.hud(drafting=player == 1), now)
+                if action != STAY:
+                    sent = send_time(advisor, [(key[0], key[2]) for key in keys], now)
+                    keys.append((action, player, sent, advisor.note))
+                    player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+            return keys
+
+        enabled = drive(True)
+        self.assertEqual([key[0] for key in enabled[:2]], [JUMP, MOVE_UP])
+        self.assertTrue(enabled[0][3].startswith("trail rival jump"))
+        self.assertEqual(enabled[1][3], "trail air exit 0")
+        self.assertLess(enabled[1][2] + AdvisorParams.input_latency_s + AdvisorParams.leave_lane_s, 2.5)
+        for name, keys in (
+            ("disabled", drive(False)),
+            ("blocked", drive(True, blocked=True)),
+            ("strip", drive(True, strip=True)),
+            ("no preceding strip", drive(True, after_strip=False)),
+        ):
+            with self.subTest(name):
+                self.assertFalse(any(note and note.startswith("trail rival jump") for _, _, _, note in keys))
+
+    def test_strip_jump_enters_adjacent_trail_then_jumps_out_before_the_rival(self):
+        params = bound_advisor_params(AdvisorParams(
+            trail_late_switch_s=0.005, trail_rival_margin_s=0.05, ahead_cone_cost=0.5,
+            strip_jump_commit_s=0.3, ground_long_px=34, steady_lanes=True, side_vault_s=0.06,
+            trail_join_hold_s=0.6, opening_vault_s=14, trail_reach_lanes=2, trail_cone_jump=True,
+            cornered_exit=True, trail_stay_jump=True, air_trail=True, trail_jump_exit=True, vault=False,
+        ))
+        advisor, player, keys = StrategyAdvisor(params), 1, []
+        cones = self.cone_chains({1: [2.3, 5.0], 2: [2.45, 5.0]})
+        strip = self.strip_ahead(1, 1.4, seen_from=1.0, length=110.0)
+        for tick in range(32):
+            now = 1.5 + tick * 0.125
+            gap = self.RIVAL_PX_S * (3.3 - now)
+            rival = lane(trail=1.0 if gap > -30 else 0.0)
+            if 25 <= gap <= 216:
+                rival = lane(obstacle=(1, 0, 0), gap=gap, length=28, trail=1.0)
+            if -40 < gap < 60:
+                rival = replace(rival, trail_here=1.0)
+            lanes = strip(now, cones(now, [rival, CLEAR, CLEAR]))
+            action = advisor.act(
+                view(lanes, player=player, scroll=GAME_SCROLL), self.hud(chain=int(now >= 2.0)), now,
+            )
+            if action != STAY:
+                sent = send_time(advisor, [(key[0], key[2]) for key in keys], now)
+                keys.append((action, player, sent, advisor.note))
+                player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
+        self.assertEqual([key[0] for key in keys[:4]], [JUMP, MOVE_UP, JUMP, MOVE_DOWN])
+        self.assertTrue(keys[1][3].startswith("air trail"))
+        self.assertTrue(keys[2][3].startswith("trail rival jump"))
+        self.assertEqual(keys[3][3], "trail air exit 1")
+        self.assertLess(keys[3][2] + params.input_latency_s + params.leave_lane_s, 3.3)
+
+    def test_trail_jump_does_not_send_an_exit_into_a_newly_blocked_lane(self):
+        advisor = StrategyAdvisor(AdvisorParams())
+        advisor._last_jump_at = advisor._last_key_at = 1.0
+        advisor._kmh = 418.0
+        advisor._trail_exit = (1, 0, 1.18, 1.0)
+        advisor._trail_exit_strict = True
+        blocked = lane(obstacle_here=1.0)
+        road = view([blocked, CLEAR, blocked], player=1, scroll=GAME_SCROLL)
+        advisor.obstacles.update(road, 1.2)
+        self.assertEqual(advisor._trail_air_exit(road, 1, 1.2, 0.125), STAY)
+        self.assertEqual(advisor.note, "trail air exit blocked")
 
 
 class ShaperTests(unittest.TestCase):

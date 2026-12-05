@@ -4,16 +4,44 @@ import unittest
 
 import numpy as np
 from PIL import Image
+from playwright.sync_api import sync_playwright
 
+import config
 from vision_utils import (
+    OBSERVE_SCRIPT,
     TextLine,
     decode_frame,
     decode_lane_capture,
     frame_from_image,
     hud_features,
+    observe_args,
     parse_hud,
     warning_text_lines,
 )
+
+
+class BrowserFocusTests(unittest.TestCase):
+    def test_observation_moves_space_off_restart_button_without_intercepting_game_keys(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=config.BROWSER_CHANNEL, headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content(
+                    '<div id="fc-stage"></div>'
+                    '<button id="restart" onclick="window.starts++">Restart</button>'
+                    "<script>window.starts=0; window.jumps=0;"
+                    "window.addEventListener('keydown', e => {if(e.code==='Space') window.jumps++})</script>"
+                )
+                page.locator("#restart").focus()
+
+                page.evaluate(OBSERVE_SCRIPT, observe_args(True))
+                page.keyboard.press("Space")
+
+                self.assertEqual(page.evaluate("document.activeElement.id"), "fc-stage")
+                self.assertEqual(page.evaluate("window.starts"), 0)
+                self.assertEqual(page.evaluate("window.jumps"), 1)
+            finally:
+                browser.close()
 
 RUNNING_HUD = {
     "charge": "62",

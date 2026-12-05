@@ -90,6 +90,39 @@ class OutcomeTests(unittest.TestCase):
 
 
 class LiveRunGuardTests(unittest.TestCase):
+    def test_start_request_permission_is_consumed_once(self):
+        env = BrowserRacingEnv(allow_live_runs=True)
+        env._start_request_pending = True
+        route = mock.Mock()
+        route.request.url = f"https://{config.GAME_HOST}/api/runs/start"
+        route.request.method = "POST"
+
+        env._guard_run_start(route)
+        env._guard_run_start(route)
+
+        route.continue_.assert_called_once()
+        route.abort.assert_called_once_with("blockedbyclient")
+        self.assertTrue(env._unexpected_run_start)
+
+    def test_closing_the_browser_clears_a_blocked_start(self):
+        env = BrowserRacingEnv(allow_live_runs=True)
+        env._unexpected_run_start = True
+
+        env._close_browser()
+
+        self.assertFalse(env._unexpected_run_start)
+
+    def test_start_request_without_permission_is_blocked(self):
+        env = BrowserRacingEnv()
+        route = mock.Mock()
+        route.request.url = f"https://{config.GAME_HOST}/api/runs/start"
+        route.request.method = "POST"
+
+        env._guard_run_start(route)
+
+        route.continue_.assert_not_called()
+        route.abort.assert_called_once_with("blockedbyclient")
+
     def test_reset_refuses_without_permission_before_opening_browser(self):
         env = BrowserRacingEnv()
         with mock.patch.object(env, "open") as open_browser:
@@ -145,6 +178,61 @@ class StepWiringTests(unittest.TestCase):
 
         self.assertEqual(info["shaping_reward"], 0.0)
 
+    def test_unexpected_start_stops_the_episode_before_another_key(self):
+        env = self.env()
+        page = env._page
+        env._unexpected_run_start = True
+
+        _, _, terminated, truncated, info = env.step(3)
+
+        self.assertFalse(terminated)
+        self.assertTrue(truncated)
+        self.assertIn("Unexpected run-start request", info["error"])
+        page.keyboard.press.assert_not_called()
+
+    def test_manual_opening_blocks_driving_keys_until_handover_and_resynchronizes_lane(self):
+        env = self.env(manual_start=True)
+        env._page.evaluate.side_effect = lambda script, *args: (
+            False if script == "() => window.__racingHandover"
+            else self.RAW if script == OBSERVE_SCRIPT else None
+        )
+        self.assertFalse(env.handover_ready())
+        env.step(0)
+        with self.assertRaisesRegex(ValueError, "manual opening"):
+            env.step(3)
+        env._page.keyboard.press.assert_not_called()
+
+        env._page.evaluate.side_effect = lambda script, *args: (
+            True if script == "() => window.__racingHandover" else None
+        )
+        self.assertFalse(env.handover_ready())
+        env._vision_lane = 2
+        self.assertFalse(env.handover_ready())
+        env._vision_lane = None
+        self.assertFalse(env.handover_ready())
+        env._vision_lane = 2
+        self.assertFalse(env.handover_ready())
+        self.assertTrue(env.handover_ready())
+        self.assertEqual(env.last_lane_view.player_lane, 2)
+        self.assertEqual(env._player_lane.lane, 2)
+        self.assertFalse(env.manual_opening)
+
+    def test_manual_handover_fails_explicitly_if_the_observer_is_missing(self):
+        env = self.env(manual_start=True)
+        env._page.evaluate.return_value = None
+        env._page.evaluate.side_effect = None
+        with self.assertRaisesRegex(RuntimeError, "observer is unavailable"):
+            env.handover_ready()
+        env._page.keyboard.press.assert_not_called()
+
+    def test_manual_opening_still_stops_on_a_hit(self):
+        env = self.env(manual_start=True, stop_on_hit=True)
+        env._state = hud(distance_km=9.0, charge_pct=80.0, spare_hits=4)
+        _, _, terminated, truncated, info = env.step(0)
+        self.assertFalse(terminated)
+        self.assertTrue(truncated)
+        self.assertEqual(info["outcome"], "hit")
+
 
 class StopBeforeEndTests(unittest.TestCase):
     def test_stops_when_the_next_hit_charge_or_finish_could_end_the_run(self):
@@ -198,6 +286,65 @@ class SetbackTests(unittest.TestCase):
         _, _, _, truncated, info = env.step(0)
         self.assertEqual((truncated, info["outcome"]), (True, "missed-strip"))
         self.assertIsNone(env._page)
+
+    def test_restart_in_page_pauses_a_cut_off_run_and_falls_back_to_closing(self):
+        for prompt_shows in (True, False):
+            with self.subTest(prompt_shows=prompt_shows):
+                env = StopBeforeEndTests().env("2 SPARE HITS", stop_on_hit=True, restart_in_page=True)
+                page = env._page
+                page.is_closed.return_value = False
+                locators = {}
+                page.locator.side_effect = lambda selector: locators.setdefault(selector, mock.Mock())
+                if not prompt_shows:
+                    page.locator(config.RESTART_CONFIRM_SELECTOR).wait_for.side_effect = PlaywrightError("none")
+                env._context = mock.Mock()
+
+                _, _, _, truncated, info = env.step(0)
+
+                self.assertEqual((truncated, info["outcome"]), (True, "hit"))
+                locators[config.RESTART_BUTTON_SELECTOR].click.assert_called_once()
+                self.assertEqual(env._page is page, prompt_shows)
+
+    def test_restart_in_page_starts_the_next_run_from_the_confirm_button(self):
+        env = BrowserRacingEnv(allow_live_runs=True, max_live_runs=2, restart_in_page=True)
+        page = env._page = mock.Mock()
+        start, restart, confirm = mock.Mock(), mock.Mock(), mock.Mock()
+        start.is_visible.return_value = False
+        confirm.is_visible.return_value = True
+        page.locator.side_effect = {
+            config.START_BUTTON_SELECTOR: start,
+            config.RESTART_BUTTON_SELECTOR: restart,
+            config.RESTART_CONFIRM_SELECTOR: confirm,
+        }.get
+
+        env._start_run()
+
+        confirm.click.assert_called_once()
+        restart.click.assert_not_called()
+        start.click.assert_not_called()
+        page.reload.assert_not_called()
+        self.assertEqual(env.live_runs_started, 1)
+
+    def test_restart_in_page_waits_for_h_then_reopens_the_prompt_before_confirming(self):
+        env = BrowserRacingEnv(allow_live_runs=True, max_live_runs=2, restart_in_page=True, manual_start=True)
+        page = env._page = mock.Mock()
+        start, restart, confirm = mock.Mock(), mock.Mock(), mock.Mock()
+        start.is_visible.return_value = False
+        confirm.is_visible.return_value = False  # pressing H closed the pause panel
+        page.locator.side_effect = {
+            config.START_BUTTON_SELECTOR: start,
+            config.RESTART_BUTTON_SELECTOR: restart,
+            config.RESTART_CONFIRM_SELECTOR: confirm,
+        }.get
+        order = mock.Mock()
+        order.attach_mock(page.wait_for_function, "wait")
+        order.attach_mock(restart.click, "restart")
+        order.attach_mock(confirm.click, "confirm")
+
+        env._start_run()
+
+        self.assertEqual([c[0] for c in order.mock_calls][:3], ["wait", "restart", "confirm"])
+        self.assertEqual(order.mock_calls[0].args[0], "() => window.__racingHandover")
 
 
 class StripWarningTests(unittest.TestCase):

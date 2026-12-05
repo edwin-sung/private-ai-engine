@@ -25,6 +25,10 @@ RACE_START_TIMEOUT_MS = 20_000
 STAGE_SELECTOR = "#fc-stage"
 PROMPT_SELECTOR = "#fc-prompt"
 START_BUTTON_SELECTOR = '#fc-prompt button:has-text("Start your run")'
+# "Restart run" under the track pauses the run and asks to confirm; the confirm button starts a new run at once.
+RESTART_BUTTON_SELECTOR = "#fc-restart"
+RESTART_CONFIRM_SELECTOR = "#fc-restart-confirm"
+RESTART_CONFIRM_TIMEOUT_MS = 3_000
 RESULT_PANEL_SELECTOR = "#fc-result"
 CHARGE_METER_SELECTOR = "#fc-hud .fc-energy[role='meter']"
 # The meter's fill width shows the charge to 0.1%; the meter's aria value is rounded to whole percent.

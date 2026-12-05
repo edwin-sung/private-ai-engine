@@ -15,6 +15,7 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Route
 from playwright.sync_api import sync_playwright
 
 import config
@@ -137,11 +138,42 @@ CONTROL_INPUT_DUMP_SCRIPT = """
   dropped: window.__racingInputEvidence.dropped,
 }
 """
+HANDOVER_SCRIPT = """
+(() => {
+  if (window.top !== window || location.hostname !== %s) return;
+  window.__racingHandover = false;
+  window.addEventListener('keydown', event => {
+    if (!event.isTrusted || event.code !== 'KeyH' || event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.target instanceof Element && event.target.closest('input,textarea,[contenteditable]')) return;
+    window.__racingHandover = true;
+  }, { capture: true, passive: true });
+})();
+"""
+HANDOVER_POLL_SCRIPT = "() => window.__racingHandover"
+HANDOVER_RESET_SCRIPT = "() => { if (typeof window.__racingHandover !== 'boolean') throw new Error('Handover observer unavailable'); window.__racingHandover = false; }"
+# A page kept open across runs keeps its observers: empty what they collected so each run starts afresh.
+PAGE_EVIDENCE_RESET_SCRIPT = """
+() => {
+  if (window.__racingInputEvidence) {
+    window.__racingInputEvidence.events = [];
+    window.__racingInputEvidence.dropped = 0;
+  }
+  if (window.__diag) {
+    window.__diag.long_tasks = [];
+    window.__diag.resources = [];
+    window.__diag.frame_gaps = [];
+  }
+}
+"""
 
 
 def control_input_script(host: str) -> str:
     """Observe only gameplay controls in the game's top page, without intercepting or changing them."""
     return CONTROL_INPUT_SCRIPT % (json.dumps(host), json.dumps(list(config.KEY_BINDINGS.values())))
+
+
+def handover_script(host: str) -> str:
+    return HANDOVER_SCRIPT % json.dumps(host)
 
 
 class AuthenticationRequiredError(RuntimeError):
@@ -325,6 +357,8 @@ class BrowserRacingEnv(gym.Env):
         hard_stop_s: float | None = config.HARD_STOP_RUN_TIME_S,
         stop_before_standstill_s: float | None = None,
         manual_vault: bool = False,
+        manual_start: bool = False,
+        restart_in_page: bool = False,
     ) -> None:
         super().__init__()
         if max_live_runs < 0:
@@ -354,12 +388,23 @@ class BrowserRacingEnv(gym.Env):
         self.stop_before_standstill_s = stop_before_standstill_s or None
         # A player sends a vault's lane keys in the air by hand: read where the car landed off the camera.
         self.manual_vault = manual_vault
+        self.manual_start = manual_start
+        self.manual_opening = manual_start
+        # Pause a cut-off run with the game's own "Restart run" and confirm it for the next run, in the same window.
+        self.restart_in_page = restart_in_page
+        self._page_used = False
+        self._handover_requested = False
+        self._handover_lane: int | None = None
+        self._handover_lane_count = 0
+        self._vision_lane: int | None = None
         # (run timer s, speed km/h) readings of the coast under way, and the spare hits it began with.
         self._coast: list[tuple[float, float]] = []
         self._coast_hits: int | None = None
         self._diagnostics: dict[str, Any] | None = None
         self._inputs_captured = False
         self.live_runs_started = 0
+        self._start_request_pending = False
+        self._unexpected_run_start = False
         self.last_frame_source: str | None = None
         self.last_lane_view = LaneView.empty()
         self.last_lane_capture: tuple[np.ndarray, float] | None = None
@@ -400,6 +445,7 @@ class BrowserRacingEnv(gym.Env):
         if self._page is not None and not self._page.is_closed():
             return
         self._close_browser()
+        self._page_used = False
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         try:
             self._playwright = sync_playwright().start()
@@ -410,10 +456,13 @@ class BrowserRacingEnv(gym.Env):
                 viewport=config.VIEWPORT,
             )
             self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+            self._context.route("**/api/runs/start**", self._guard_run_start)
             if self.page_diagnostics:
                 self._page.add_init_script(page_diagnostics_script(config.GAME_HOST))
             if self.manual_vault and self.recorder is not None:
                 self._page.add_init_script(control_input_script(config.GAME_HOST))
+            if self.manual_start:
+                self._page.add_init_script(handover_script(config.GAME_HOST))
             if self.recorder is not None:
                 recorder = self.recorder
                 self._page.on("request", lambda r: recorder.note_request(r.resource_type, r.method, r.url))
@@ -446,6 +495,11 @@ class BrowserRacingEnv(gym.Env):
         if self._page is None:
             raise RuntimeError("Call open() or reset() before observe().")
         raw = self._page.evaluate(OBSERVE_SCRIPT, observe_args(focus_stage))
+        if self.recorder is not None:
+            if raw.get("guideClosed"):
+                self.recorder.event("guide-closed")
+            if raw.get("focusTakenBy"):
+                self.recorder.event(f"focus-taken {raw['focusTakenBy']}")
         state = parse_hud(raw["hud"])
         self.last_lane_view = self._lane_view(raw.get("lanes"))
         if raw.get("frame"):
@@ -459,11 +513,13 @@ class BrowserRacingEnv(gym.Env):
         capture = decode_lane_capture(raw)
         if capture is None:
             self.last_lane_capture = None
+            self._vision_lane = None
             return LaneView.empty()
         rgba, row_white, row_samples = capture
         canvas_height = float(raw["canvasHeight"])
         self.last_lane_capture = (rgba, canvas_height)
         view = build_lane_view(rgba, row_white, row_samples, canvas_height, self._dividers)
+        self._vision_lane = view.player_lane
         if view.geometry_ok:
             self._dividers = view.dividers
         now = time.perf_counter()
@@ -481,10 +537,27 @@ class BrowserRacingEnv(gym.Env):
         self._save_telemetry("reset")
         self.open()
         try:
+            if self._page_used:
+                self._page.evaluate(PAGE_EVIDENCE_RESET_SCRIPT)
+            self._page_used = True
+            if self.manual_start:
+                self._page.evaluate(HANDOVER_RESET_SCRIPT)
+                self.manual_opening = True
+                self._handover_requested = False
+                self._handover_lane = None
+                self._handover_lane_count = 0
+                self._vision_lane = None
             if self.recorder is not None:
                 self.recorder.start()
                 self._inputs_captured = False
-            self._start_run()
+            # A start blocked earlier was aborted before it reached the game, so it does not hold up this run.
+            self._unexpected_run_start = False
+            try:
+                self._start_run()
+            finally:
+                self._start_request_pending = False
+            if self._unexpected_run_start:
+                raise PlaywrightError("Unexpected run-start request blocked.")
             self._last_action_at = None
             self._last_hit_step = None
             self._coast.clear()
@@ -493,10 +566,13 @@ class BrowserRacingEnv(gym.Env):
             self._shaper.reset()
             self._scroll.reset()
             self._player_lane.reset()
-            self._show_demo_status("AUTOMATED DEMO | READY")
+            self._show_demo_status(
+                "MANUAL OPENING | PRESS H AFTER THIRD VAULT AND LANDING" if self.manual_start
+                else "AUTOMATED DEMO | READY"
+            )
             state, frame = self.observe(focus_stage=True)
         except PlaywrightError as exc:
-            self._close_browser()
+            self._abandon_run()
             raise BrowserSessionError(f"Could not start a run: {exc}") from exc
         self._state = state
         self._steps = 0
@@ -518,11 +594,15 @@ class BrowserRacingEnv(gym.Env):
         action = int(action)
         if not self.action_space.contains(action):
             raise ValueError(f"Invalid action: {action}")
+        if self.manual_opening and action != 0:
+            raise ValueError("Driving actions are disabled during the manual opening.")
 
         started = time.perf_counter()
         previous_view = self.last_lane_view
         pressed = False
         try:
+            if self._unexpected_run_start:
+                raise PlaywrightError("Unexpected run-start request blocked.")
             key = config.KEY_BINDINGS.get(action)
             if key:
                 gap = key_gap_seconds(self.action_cooldown_s, min_gap_s)
@@ -552,13 +632,18 @@ class BrowserRacingEnv(gym.Env):
                     f"{gap:.2f} S MIN GAP"
                 )
             else:
-                self._show_demo_status(f"AUTOMATED DEMO | {ACTION_LABELS[action]}")
+                self._show_demo_status(
+                    "MANUAL OPENING | PRESS H AFTER THIRD VAULT AND LANDING" if self.manual_opening
+                    else f"AUTOMATED DEMO | {ACTION_LABELS[action]}"
+                )
             self._pause_until(started + self.step_interval_s)
             state, frame = self.observe(focus_stage=True)
+            if self._unexpected_run_start:
+                raise PlaywrightError("Unexpected run-start request blocked.")
         except _RunCutOff as stop:
             return self._cut_off(stop.state, action if pressed else 0, stop.reason)
         except PlaywrightError as exc:
-            self._close_browser()
+            self._abandon_run()
             info = self._info(None)
             info["error"] = str(exc)
             info["telemetry"] = self._save_telemetry("error")
@@ -593,7 +678,7 @@ class BrowserRacingEnv(gym.Env):
             if self.recorder is not None:
                 self.recorder.event(restart or "stopped-before-end")
             self._capture_diagnostics()
-            self._close_browser()
+            self._abandon_run()
         truncated = not terminated and (stopped or restart is not None or self._steps >= self.max_episode_steps)
         info = self._info(restart or ("stopped" if stopped else outcome))
         info["shaping_reward"] = shaping
@@ -602,6 +687,42 @@ class BrowserRacingEnv(gym.Env):
         if terminated or truncated:
             info["telemetry"] = self._save_telemetry(info["outcome"] or "truncated")
         return self._observation(), reward + shaping, terminated, truncated, info
+
+    def handover_ready(self) -> bool:
+        """Accept H only after two matching camera lane readings, then seed the automated tracker."""
+        if not self.manual_opening:
+            return True
+        if self._page is None:
+            raise RuntimeError("The game page closed before manual handover.")
+        if not self._handover_requested:
+            requested = self._page.evaluate(HANDOVER_POLL_SCRIPT)
+            if not isinstance(requested, bool):
+                raise RuntimeError("The manual handover observer is unavailable.")
+            if not requested:
+                return False
+            self._handover_requested = True
+            self._handover_lane = None
+            self._handover_lane_count = 0
+            print("Handover requested; confirming your landed lane.", flush=True)
+            return False
+        seen = self._vision_lane
+        if seen is None:
+            self._handover_lane, self._handover_lane_count = None, 0
+            return False
+        if seen != self._handover_lane:
+            self._handover_lane, self._handover_lane_count = seen, 1
+            return False
+        self._handover_lane_count += 1
+        if self._handover_lane_count < 2:
+            return False
+        self._player_lane.reset()
+        lane = self._player_lane.update(seen, time.perf_counter())
+        self.last_lane_view = replace(self.last_lane_view, player_lane=lane)
+        self.manual_opening = False
+        if self.recorder is not None:
+            self.recorder.event("manual handover")
+        print(f"Advisor taking over in lane {lane + 1}.", flush=True)
+        return True
 
     def _restart_reason(self, setback: str | None, warning: bool) -> str | None:
         """What to give the run up for at this look, if it is one of the setbacks the run was asked to stop on.
@@ -709,7 +830,7 @@ class BrowserRacingEnv(gym.Env):
         if self.recorder is not None:
             self.recorder.event(reason)
         self._capture_diagnostics()
-        self._close_browser()
+        self._abandon_run()
         info = self._info(reason)
         info["shaping_reward"] = 0.0
         info["stopped_before_end"] = False
@@ -799,9 +920,72 @@ class BrowserRacingEnv(gym.Env):
         if self.live_runs_started >= self.max_live_runs:
             raise LiveRunLimitError(f"Live run limit reached ({self.max_live_runs}).")
 
+    def _guard_run_start(self, route: Route) -> None:
+        request = route.request
+        url = urlparse(request.url)
+        if request.method != "POST" or url.hostname != config.GAME_HOST or url.path != "/api/runs/start":
+            route.continue_()
+            return
+        if self.allow_live_runs and self._start_request_pending:
+            self._start_request_pending = False
+            route.continue_()
+            return
+        self._unexpected_run_start = True
+        if self.recorder is not None:
+            self.recorder.event("unexpected-run-start-blocked")
+        print("Unexpected run-start request blocked.", file=sys.stderr, flush=True)
+        route.abort("blockedbyclient")
+
+    def _abandon_run(self) -> None:
+        """Stop a run before the game can finish or end it: pause it at the restart prompt, or close the browser."""
+        if self.restart_in_page and self._page is not None and not self._page.is_closed():
+            self._capture_inputs()
+            try:
+                self._page.locator(config.RESTART_BUTTON_SELECTOR).click(timeout=config.RESTART_CONFIRM_TIMEOUT_MS)
+                self._page.locator(config.RESTART_CONFIRM_SELECTOR).wait_for(
+                    state="visible", timeout=config.RESTART_CONFIRM_TIMEOUT_MS
+                )
+                if self.recorder is not None:
+                    self.recorder.event("restart-paused")
+                return
+            except PlaywrightError:
+                pass  # no restart prompt: fall back to closing the window
+        self._close_browser()
+
+    def _restart_in_page(self) -> bool:
+        """Start the next run from the game's restart prompt, opening the prompt first if needed."""
+        page = self._page
+        confirm = page.locator(config.RESTART_CONFIRM_SELECTOR)
+        if self.manual_start:
+            # The next run starts the moment it is confirmed: hold it until the player presses H to say they are ready.
+            # The key press can close the game's pause panel, so the prompt is (re)opened only afterwards.
+            page.evaluate(HANDOVER_RESET_SCRIPT)
+            self._show_demo_status("PAUSED | PRESS H TO START THE NEXT RUN")
+            page.wait_for_function(HANDOVER_POLL_SCRIPT, timeout=0)
+            page.evaluate(HANDOVER_RESET_SCRIPT)
+        try:
+            if not confirm.is_visible():
+                restart = page.locator(config.RESTART_BUTTON_SELECTOR)
+                if not restart.is_visible() or not restart.is_enabled():
+                    return False
+                restart.click(timeout=config.RESTART_CONFIRM_TIMEOUT_MS)
+                confirm.wait_for(state="visible", timeout=config.RESTART_CONFIRM_TIMEOUT_MS)
+        except PlaywrightError:
+            return False
+        # Count the run before clicking so a failed start can never exceed the limit.
+        self.live_runs_started += 1
+        if self.recorder is not None:
+            self.recorder.event("restart-confirm-click")
+        self._start_request_pending = True
+        confirm.click()
+        return True
+
     def _start_run(self) -> None:
         page = self._page
         start_button = page.locator(config.START_BUTTON_SELECTOR)
+        if self.restart_in_page and not start_button.is_visible() and self._restart_in_page():
+            page.wait_for_function(RUN_STARTED_SCRIPT, arg=run_started_args(), timeout=config.RACE_START_TIMEOUT_MS)
+            return
         if not start_button.is_visible():
             page.reload(wait_until="domcontentloaded", timeout=config.PAGE_LOAD_TIMEOUT_MS)
         start_button.wait_for(state="visible", timeout=config.PAGE_LOAD_TIMEOUT_MS)
@@ -809,6 +993,7 @@ class BrowserRacingEnv(gym.Env):
         self.live_runs_started += 1
         if self.recorder is not None:
             self.recorder.event("start-click")
+        self._start_request_pending = True
         start_button.click()
         page.wait_for_function(RUN_STARTED_SCRIPT, arg=run_started_args(), timeout=config.RACE_START_TIMEOUT_MS)
 
@@ -854,3 +1039,4 @@ class BrowserRacingEnv(gym.Env):
         self._playwright = None
         self._context = None
         self._page = None
+        self._unexpected_run_start = False

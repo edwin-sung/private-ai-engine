@@ -82,7 +82,27 @@ OBSERVE_SCRIPT = (
 
   // Keys go to the focused element; keep focus on the race stage so Space cannot activate a button.
   const stage = query(selectors.stage);
-  if (focusStage && stage && document.activeElement !== stage) stage.focus({preventScroll: true});
+  // The game's modal quick start guide can pop up mid-run, steal focus and take the keys: shut it with its own button.
+  const guide = document.getElementById('fc-guide');
+  let guideClosed = false;
+  if (focusStage && guide && guide.open) {
+    guideClosed = true;
+    const close = document.getElementById('fc-guide-close');
+    if (close) close.click();
+    if (guide.open) guide.close();
+  }
+  let focusTakenBy = null;
+  if (focusStage && stage && document.activeElement !== stage) {
+    const away = document.activeElement;
+    if (away && away !== document.body) focusTakenBy = `${away.tagName.toLowerCase()}${away.id ? '#' + away.id : ''}`;
+    if (!stage.hasAttribute('tabindex')) stage.tabIndex = -1;
+    stage.focus({preventScroll: true});
+    if (document.activeElement !== stage) {
+      const held = document.activeElement;
+      const label = held ? `${held.tagName.toLowerCase()}${held.id ? '#' + held.id : ''} "${(held.textContent || '').trim().slice(0, 40)}"` : 'nothing';
+      throw new Error(`Could not focus the race stage (focus held by ${label})`);
+    }
+  }
 
   let lanes = null;
   let lanesError = null;
@@ -145,7 +165,7 @@ OBSERVE_SCRIPT = (
   } catch (error) {
     lanesError = String(error);
   }
-  return {hud, frame, frameError, lanes, lanesError};
+  return {hud, frame, frameError, lanes, lanesError, guideClosed, focusTakenBy};
 }
 """
 )

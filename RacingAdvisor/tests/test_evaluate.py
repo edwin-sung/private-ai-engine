@@ -185,6 +185,40 @@ class OptionCheckTests(unittest.TestCase):
         for extra, expected in (([], False), (["--manual-vault"], True)):
             self.assertEqual(self.env_kwargs(*extra)["manual_vault"], expected)
 
+    def test_manual_opening_requires_a_visible_heuristic_and_is_opt_in(self):
+        for extra in (("model.zip", "--allow-live-runs", "--manual-start"),
+                      ("--policy", "heuristic", "--allow-live-runs", "--manual-start", "--headless")):
+            code, message = self.refused(*extra)
+            self.assertEqual(code, 2)
+            self.assertIn("--manual-start needs a visible browser and --policy heuristic", message)
+        self.assertFalse(self.env_kwargs()["manual_start"])
+        self.assertTrue(self.env_kwargs("--manual-start")["manual_start"])
+
+    def test_manual_opening_does_not_consult_the_advisor_until_handover(self):
+        finished = {"outcome": "hit", "finished": False, "distance_km": 10.0, "run_time_s": 12.0}
+        with (
+            mock.patch("evaluate.BrowserRacingEnv") as env_class,
+            mock.patch("evaluate.StrategyAdvisor.act", return_value=3) as act,
+            mock.patch("evaluate.append_log"),
+            mock.patch.object(
+                sys, "argv",
+                ["evaluate.py", "--policy", "heuristic", "--allow-live-runs", "--manual-start"],
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            env = env_class.return_value
+            env.reset.return_value = (None, {})
+            env.last_lane_view, env.hud_state, env.recorder = LaneView.empty(), HudState(), None
+            env.handover_ready.side_effect = [False, False, True]
+            env.step.side_effect = [
+                (None, 0.0, False, False, {}),
+                (None, 0.0, False, False, {}),
+                (None, 0.0, False, True, finished),
+            ]
+            self.assertEqual(main(), 0)
+            self.assertEqual([call.args[0] for call in env.step.call_args_list], [0, 0, 3])
+            self.assertEqual(act.call_count, 1)
+
     def finished_batch(self, *extra):
         """The environment and printed output of a three-run batch whose every run finishes."""
         finished = {"outcome": "finished", "finished": True, "distance_km": 1480.0, "run_time_s": 132.5}
@@ -231,6 +265,47 @@ class OptionCheckTests(unittest.TestCase):
                 self.env_kwargs(*extra)
 
             self.assertEqual(advisor_class.call_args.args[0].vault_strip_margin_s, expected)
+
+    def test_turns_the_advisors_own_vaults_off_only_when_asked_to(self):
+        for extra, expected in (([], True), (["--no-vault"], False)):
+            with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
+                self.env_kwargs(*extra)
+
+            self.assertEqual(advisor_class.call_args.args[0].vault, expected)
+
+    def test_enables_trail_jump_exit_only_when_asked_to(self):
+        for extra, expected in (([], False), (["--trail-jump-exit"], True)):
+            with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
+                self.env_kwargs("--air-trail", "--cornered-exit", *extra)
+            self.assertEqual(advisor_class.call_args.args[0].trail_jump_exit, expected)
+
+    def test_strip_vault_is_opt_in_and_independent_of_general_vaults(self):
+        for extra, expected in ((["--no-vault"], False), (["--no-vault", "--strip-vault"], True)):
+            with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
+                self.env_kwargs(*extra)
+            params = advisor_class.call_args.args[0]
+            self.assertFalse(params.vault)
+            self.assertEqual(params.strip_vault, expected)
+
+    def test_logs_a_five_millisecond_trail_switch_without_rounding(self):
+        finished = {"outcome": "hit", "finished": False, "distance_km": 10.0, "run_time_s": 12.0}
+        argv = [
+            "evaluate.py", "--policy", "heuristic", "--allow-live-runs", "--trail-late-switch-s", "0.005",
+        ]
+        with (
+            mock.patch("evaluate.BrowserRacingEnv") as env_class,
+            mock.patch("evaluate.append_log") as append,
+            mock.patch.object(sys, "argv", argv),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            env = env_class.return_value
+            env.reset.return_value = (None, {})
+            env.step.return_value = (None, 0.0, False, True, finished)
+            env.last_lane_view, env.hud_state, env.recorder = LaneView.empty(), HudState(), None
+            self.assertEqual(main(), 0)
+        models = [call.args[1]["model"] for call in append.call_args_list if "model" in call.args[1]]
+        self.assertTrue(models)
+        self.assertTrue(all("+trail-late+0.005" in model for model in models))
 
     def test_hands_the_opening_vault_to_the_advisor_within_bounds_only_when_asked_to(self):
         side = ["--side-vault-s", "0.06"]

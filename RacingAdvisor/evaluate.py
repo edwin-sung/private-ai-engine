@@ -14,11 +14,13 @@ from pathlib import Path
 from playwright.sync_api import Error as PlaywrightError
 
 import config
-from browser_env import LIVE_RUN_NOTICE, BrowserRacingEnv
+from browser_env import LIVE_RUN_NOTICE, BrowserRacingEnv, BrowserSessionError
 from strategy import AdvisorParams, DrivingMetrics, StrategyAdvisor, adapt_advisor_params, bound_advisor_params
 from telemetry import RunRecorder
 
 ALGORITHMS = ("ppo", "dqn")
+# A batch restarts the game after an environment error, but gives up after this many in a row.
+MAX_CONSECUTIVE_ERRORS = 5
 LOG_FIELDS = ("timestamp", "automated", "model", "run", "outcome", "distance_km", "run_time_s", "reward")
 METRIC_FIELDS = ("timestamp", "model", "run", "outcome", "distance_km", *DrivingMetrics().summary())
 ADVISOR_METRICS = (
@@ -63,6 +65,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--runs", type=int, default=1, help="Number of live runs to start.")
     parser.add_argument("--algo", choices=ALGORITHMS, default=config.DEFAULT_ALGORITHM)
     parser.add_argument("--headless", action="store_true", help="Hide the browser window.")
+    parser.add_argument(
+        "--manual-start",
+        action="store_true",
+        help="Drive the opening manually; press H after landing to hand control to the heuristic advisor.",
+    )
     parser.add_argument("--stochastic", action="store_true", help="Sample actions instead of using the best action.")
     parser.add_argument(
         "--stop-before-end",
@@ -76,6 +83,14 @@ def parse_args() -> argparse.Namespace:
         "--stop-on-hit",
         action="store_true",
         help="Close the browser at a run's first hit and go on to the next run (logged as outcome 'hit').",
+    )
+    parser.add_argument(
+        "--restart-in-page",
+        action="store_true",
+        help=(
+            "Keep one browser window for the whole batch: a run cut off early is paused with the game's own "
+            "\"Restart run\" button instead of closing the browser, and the next run starts from its confirm button."
+        ),
     )
     parser.add_argument(
         "--stop-on-missed-strip",
@@ -292,6 +307,43 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--vault-land-far",
+        action="store_true",
+        help=(
+            "Heuristic only (experiment): make an air vault where either the car's own lane or the rival's lane is "
+            "clear to land in, and land in whichever has its next obstacle further away, staying over the rival's "
+            "lane to land in front of it where that lane is the clearer."
+        ),
+    )
+    parser.add_argument(
+        "--no-vault",
+        action="store_true",
+        help=(
+            "Heuristic only: the advisor makes no vaults of its own (no lane keys into a rival car's lane and back "
+            "during its jumps), except when explicitly enabled by --strip-vault. Jumps timed for a rival car "
+            "passing beside the car (--side-vault-s) still go ahead."
+        ),
+    )
+    parser.add_argument(
+        "--strip-vault",
+        action="store_true",
+        help="Heuristic only (experiment): after a confirmed full strip, briefly vault a measured adjacent rival.",
+    )
+    parser.add_argument(
+        "--air-trail",
+        action="store_true",
+        help=(
+            "Heuristic only (experiment): in the air with no strip in reach, steer into a neighbouring lane onto a rival "
+            "car's trail if that drafts at least 0.3 s and a neighbouring lane lets the car hop out before the rival, "
+            "jumping a cone there that can air vault it (with --cornered-exit)."
+        ),
+    )
+    parser.add_argument(
+        "--trail-jump-exit",
+        action="store_true",
+        help="Heuristic only: jump from a joined air trail and exit into a clear adjacent lane before the rival.",
+    )
+    parser.add_argument(
         "--trail-stay-jump",
         action="store_true",
         help=(
@@ -458,6 +510,9 @@ def main() -> int:
     if args.runs < 1:
         print("--runs must be at least 1.", file=sys.stderr)
         return 2
+    if args.manual_start and (args.policy != "heuristic" or args.headless):
+        print("--manual-start needs a visible browser and --policy heuristic.", file=sys.stderr)
+        return 2
     if args.hard_stop_s < 0:
         print("--hard-stop-s must be zero (off) or greater.", file=sys.stderr)
         return 2
@@ -513,6 +568,21 @@ def main() -> int:
             "--strip-jump-commit-s, --cornered-exit and --trail-stay-jump require --policy heuristic.", file=sys.stderr
         )
         return 2
+    if args.vault_land_far and args.policy != "heuristic":
+        print("--vault-land-far requires --policy heuristic.", file=sys.stderr)
+        return 2
+    if args.air_trail and args.policy != "heuristic":
+        print("--air-trail requires --policy heuristic.", file=sys.stderr)
+        return 2
+    if args.trail_jump_exit and (args.policy != "heuristic" or not args.air_trail or not args.cornered_exit):
+        print("--trail-jump-exit requires --policy heuristic, --air-trail and --cornered-exit.", file=sys.stderr)
+        return 2
+    if args.no_vault and args.policy != "heuristic":
+        print("--no-vault requires --policy heuristic.", file=sys.stderr)
+        return 2
+    if args.strip_vault and args.policy != "heuristic":
+        print("--strip-vault requires --policy heuristic.", file=sys.stderr)
+        return 2
     if args.page_diagnostics and not args.telemetry:
         print("--page-diagnostics needs --telemetry: the entries are saved with it.", file=sys.stderr)
         return 2
@@ -533,11 +603,24 @@ def main() -> int:
     params = with_side_options(params, *side_flags)
     params = with_lane_options(params, *lane_flags)
     params = with_escape_options(params, *escape_flags)
+    if args.vault_land_far:
+        params = replace(params, vault_land_far=True)
+    if args.air_trail:
+        params = replace(params, air_trail=True)
+    if args.trail_jump_exit:
+        params = replace(params, trail_jump_exit=True)
+    if args.no_vault:
+        params = replace(params, vault=False)
+    if args.strip_vault:
+        params = replace(params, strip_vault=True)
     advisor = StrategyAdvisor(params)
     policy_name = str(args.model) if model is not None else "heuristic"
     # Tells these runs apart in the logs.
     if params.trail_late_switch_s is not None:
-        policy_name += f"+trail-late{params.trail_late_switch_s:+.2f}"
+        timing = f"{params.trail_late_switch_s:+.2f}"
+        if float(timing) != params.trail_late_switch_s:
+            timing = f"{params.trail_late_switch_s:+}"
+        policy_name += f"+trail-late{timing}"
     if params.trail_rival_margin_s is not None:
         policy_name += f"+trail-rival{params.trail_rival_margin_s:.2f}"
     if params.ground_long_px is not None:
@@ -552,6 +635,8 @@ def main() -> int:
         policy_name += f"+trail-join{params.trail_join_hold_s:g}"
     if params.manual_vault:
         policy_name += "+manual-vault"
+    if args.manual_start:
+        policy_name += "+manual-start"
     if params.ahead_cone_cost is not None:
         policy_name += f"+ahead-cone{params.ahead_cone_cost:g}"
     if params.trail_reach_lanes != AdvisorParams.trail_reach_lanes:
@@ -566,6 +651,16 @@ def main() -> int:
         policy_name += "+trail-stay-jump"
     if params.steady_lanes:
         policy_name += "+steady-lanes"
+    if params.vault_land_far:
+        policy_name += "+vault-land-far"
+    if params.air_trail:
+        policy_name += "+air-trail"
+    if params.trail_jump_exit:
+        policy_name += "+trail-jump-exit"
+    if not params.vault:
+        policy_name += "+no-vault"
+    if params.strip_vault:
+        policy_name += "+strip-vault"
     env = BrowserRacingEnv(
         allow_live_runs=True,
         max_live_runs=args.runs,
@@ -579,6 +674,8 @@ def main() -> int:
         hard_stop_s=args.hard_stop_s,
         stop_before_standstill_s=args.stop_before_standstill_s,
         manual_vault=args.manual_vault,
+        manual_start=args.manual_start,
+        restart_in_page=args.restart_in_page,
     )
     if args.hard_stop_s:
         print(f"Hard stop: a run still going when its HUD timer reaches {args.hard_stop_s:g} s is closed unfinished.")
@@ -592,17 +689,31 @@ def main() -> int:
             "Manual vault: the advisor sends no vault keys of its own; send them by hand while the car is in the air. "
             "Where the car lands is read off the camera."
         )
+    if args.manual_start:
+        print("Manual opening: drive yourself; press H after your third vault and landing to hand over.")
     best_time: float | None = None
+    consecutive_errors = 0
     try:
         for run in range(1, args.runs + 1):
-            obs, info = env.reset()
+            try:
+                obs, info = env.reset()
+            except BrowserSessionError as exc:
+                consecutive_errors += 1
+                print(f"Run {run}: error, could not start: {exc}", flush=True)
+                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                    print(f"Stopping this batch after {consecutive_errors} environment errors in a row.", file=sys.stderr)
+                    break
+                # reset() has restarted the game (or closed the browser if it could not): try the next run.
+                continue
             advisor.reset()
             metrics = DrivingMetrics()
             total_reward = 0.0
             done = False
             while not done:
                 previous_view, previous_state = env.last_lane_view, env.hud_state
-                if model is not None:
+                if args.manual_start and not env.handover_ready():
+                    action, press_delay_s, key_gap_s = 0, 0.0, None
+                elif model is not None:
                     action, _ = model.predict(obs, deterministic=not args.stochastic)
                     press_delay_s, key_gap_s = 0.0, None
                 else:
@@ -704,8 +815,17 @@ def main() -> int:
                 shown = result_panel_text(env)
                 print(f"Result panel after {args.result_dwell_s:g} s: {shown!r}")
             if "error" in info:
-                print(f"Stopping this batch after an environment error: {info['error']}", file=sys.stderr)
-                break
+                consecutive_errors += 1
+                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                    print(
+                        f"Stopping this batch after {consecutive_errors} environment errors in a row: {info['error']}",
+                        file=sys.stderr,
+                    )
+                    break
+                # The run was abandoned through the game's restart prompt (or by closing the browser): go on to the next.
+                print(f"Environment error, restarting the game: {info['error']}", file=sys.stderr)
+            else:
+                consecutive_errors = 0
     finally:
         env.close()
 
