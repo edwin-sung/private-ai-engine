@@ -264,7 +264,48 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--quick-strip-keys",
         action="store_true",
-        help="Experiment after the first downhill: target 5 ms from a post-strip jump to the first vault arrow and a random 102-112 ms between vault arrows, plus faster two-lane trail-to-strip crossings. Requires --manual-trail-assist and --telemetry.",
+        help="Experiment: faster first-leg trail-to-strip crossings and, after the first downhill, a post-strip vault targeting 5 ms from jump to first arrow and a random 102-112 ms between arrows. Requires --manual-trail-assist and --telemetry.",
+    )
+    parser.add_argument(
+        "--quick-trail-crossing",
+        action="store_true",
+        help="Use faster first-leg trail-to-strip crossings without automatic vaulting. Requires --manual-trail-assist and --telemetry.",
+    )
+    parser.add_argument(
+        "--single-strip-vault",
+        action="store_true",
+        help="Experiment: send an arrow toward a measured adjacent rival after a post-strip jump (50 ms by default), returning if the original lane is safer. From 14 s until approximately the ferry. Requires --manual-trail-assist and --telemetry.",
+    )
+    parser.add_argument(
+        "--vault-key-gap-ms",
+        type=float,
+        default=None,
+        metavar="MILLISECONDS",
+        help="Jump-to-arrow and conditional return-arrow target for post-strip vaults; also the auto double-trail exit gap (5 to 350 ms; default 50). Requires --single-strip-vault.",
+    )
+    parser.add_argument(
+        "--unattended-vault",
+        action="store_true",
+        help="Do not wait for manual double-trail entry during single-strip-vault trials; retain input tracking.",
+    )
+    parser.add_argument(
+        "--auto-double-trail",
+        action="store_true",
+        help=(
+            "Experiment, from about Calais (1239 km): also run the single post-strip vault there, and draft a trail up "
+            "to its rival, jump and send one arrow (50 ms later by default) into a neighbour clear at the landing. Requires "
+            "--unattended-vault."
+        ),
+    )
+    parser.add_argument(
+        "--auto-trail-jump-lead-s",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "With --auto-double-trail: seconds earlier than the one-front-car-length jump target; "
+            "negative jumps later, closer to its rear (-0.05 to 0.3, default -0.03)."
+        ),
     )
     parser.add_argument(
         "--quick-cross-gap-ms",
@@ -313,6 +354,11 @@ def parse_args() -> argparse.Namespace:
             "this look when its key is due less than this many seconds after the earliest one, rather than waiting "
             "for a later look that a game hitch can make late (0-0.5; 0.3 suggested)."
         ),
+    )
+    parser.add_argument(
+        "--early-post-strip-jump",
+        action="store_true",
+        help="Heuristic experiment: jump shortly after estimated full-strip clearance for a following short obstacle, or in manual-vault mode for a nearby adjacent rival, subject to safety checks.",
     )
     parser.add_argument(
         "--cornered-exit",
@@ -375,8 +421,8 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Heuristic only: prefer safe jumps in the current lane to early obstacle dodges, suppress moves for "
-            "cone counts or unseen predicted strips alone, and use normal trail-join holds even with "
-            "--trail-join-hold-s. Visible strip plans and necessary escapes still take priority."
+            "cone counts or unseen predicted strips alone, and when no visible strip or trail plan takes priority, "
+            "move one safe lane toward the middle. Use normal trail-join holds even with --trail-join-hold-s."
         ),
     )
     parser.add_argument(
@@ -540,16 +586,47 @@ def main() -> int:
     if args.manual_start and (args.policy != "heuristic" or args.headless):
         print("--manual-start needs a visible browser and --policy heuristic.", file=sys.stderr)
         return 2
+    if args.unattended_vault and not args.single_strip_vault:
+        print("--unattended-vault requires --single-strip-vault.", file=sys.stderr)
+        return 2
+    if args.vault_key_gap_ms is not None and (
+        not args.single_strip_vault or not 5 <= args.vault_key_gap_ms <= config.ACTION_COOLDOWN_MS
+    ):
+        print("--vault-key-gap-ms requires --single-strip-vault and a value between 5 and 350.", file=sys.stderr)
+        return 2
+    if args.auto_double_trail and not args.unattended_vault:
+        print("--auto-double-trail requires --unattended-vault.", file=sys.stderr)
+        return 2
+    if args.auto_trail_jump_lead_s is not None and (
+        not args.auto_double_trail or not -0.05 <= args.auto_trail_jump_lead_s <= 0.3
+    ):
+        print(
+            "--auto-trail-jump-lead-s requires --auto-double-trail and a value from -0.05 to 0.3.", file=sys.stderr
+        )
+        return 2
     if args.manual_trail_assist and (args.policy != "heuristic" or args.headless or not args.manual_vault):
         print("--manual-trail-assist requires --manual-vault, --policy heuristic and a visible browser.", file=sys.stderr)
         return 2
-    if args.quick_strip_keys and (not args.manual_trail_assist or not args.telemetry):
-        print("--quick-strip-keys requires --manual-trail-assist and --telemetry.", file=sys.stderr)
+    if (args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault) and (
+        not args.manual_trail_assist or not args.telemetry
+    ):
+        option = next(
+            name for enabled, name in (
+                (args.quick_strip_keys, "--quick-strip-keys"),
+                (args.quick_trail_crossing, "--quick-trail-crossing"),
+                (args.single_strip_vault, "--single-strip-vault"),
+            ) if enabled
+        )
+        print(f"{option} requires --manual-trail-assist and --telemetry.", file=sys.stderr)
+        return 2
+    if args.single_strip_vault and args.quick_strip_keys:
+        print("--single-strip-vault cannot be combined with --quick-strip-keys.", file=sys.stderr)
         return 2
     if args.quick_cross_gap_ms is not None and (
-        not args.quick_strip_keys or not 5 <= args.quick_cross_gap_ms <= config.ACTION_COOLDOWN_MS
+        not (args.quick_strip_keys or args.quick_trail_crossing)
+        or not 5 <= args.quick_cross_gap_ms <= config.ACTION_COOLDOWN_MS
     ):
-        print("--quick-cross-gap-ms requires --quick-strip-keys and a value between 5 and 350.", file=sys.stderr)
+        print("--quick-cross-gap-ms requires a quick-key experiment and a value between 5 and 350.", file=sys.stderr)
         return 2
     if args.hard_stop_s < 0:
         print("--hard-stop-s must be zero (off) or greater.", file=sys.stderr)
@@ -606,6 +683,9 @@ def main() -> int:
             "--strip-jump-commit-s, --cornered-exit and --trail-stay-jump require --policy heuristic.", file=sys.stderr
         )
         return 2
+    if args.early_post_strip_jump and args.policy != "heuristic":
+        print("--early-post-strip-jump requires --policy heuristic.", file=sys.stderr)
+        return 2
     if args.vault_land_far and args.policy != "heuristic":
         print("--vault-land-far requires --policy heuristic.", file=sys.stderr)
         return 2
@@ -641,6 +721,8 @@ def main() -> int:
     params = with_side_options(params, *side_flags)
     params = with_lane_options(params, *lane_flags)
     params = with_escape_options(params, *escape_flags)
+    if args.early_post_strip_jump:
+        params = replace(params, early_post_strip_jump=True)
     if args.vault_land_far:
         params = replace(params, vault_land_far=True)
     if args.air_trail:
@@ -651,10 +733,20 @@ def main() -> int:
         params = replace(params, vault=False)
     if args.strip_vault:
         params = replace(params, strip_vault=True)
-    if args.manual_trail_assist:
+    if args.manual_trail_assist and not args.unattended_vault:
         params = replace(params, manual_trail_assist=True)
     if args.quick_strip_keys:
         params = replace(params, quick_strip_keys=True)
+    if args.quick_trail_crossing:
+        params = replace(params, quick_trail_crossing=True)
+    if args.single_strip_vault:
+        params = replace(params, single_strip_vault=True)
+        if args.vault_key_gap_ms is not None:
+            params = replace(params, auto_vault_gap_s=args.vault_key_gap_ms / 1000.0)
+    if args.auto_double_trail:
+        params = replace(params, auto_double_trail=True)
+        if args.auto_trail_jump_lead_s is not None:
+            params = replace(params, auto_trail_jump_lead_s=args.auto_trail_jump_lead_s)
     advisor = StrategyAdvisor(params)
     policy_name = str(args.model) if model is not None else "heuristic"
     # Tells these runs apart in the logs.
@@ -682,6 +774,15 @@ def main() -> int:
     if params.quick_strip_keys:
         gap_label = "101-112ms" if args.quick_cross_gap_ms is None else f"{args.quick_cross_gap_ms:g}ms"
         policy_name += f"+quick-strip-keys+vault-gap102-112ms+cross-gap{gap_label}"
+    elif params.quick_trail_crossing:
+        gap_label = "101-112ms" if args.quick_cross_gap_ms is None else f"{args.quick_cross_gap_ms:g}ms"
+        policy_name += f"+quick-trail-crossing+cross-gap{gap_label}"
+    if params.single_strip_vault:
+        policy_name += f"+single-strip-vault{params.auto_vault_gap_s * 1000:g}ms"
+    if args.unattended_vault:
+        policy_name += "+unattended-vault"
+    if params.auto_double_trail:
+        policy_name += f"+auto-double-trail-lead{params.auto_trail_jump_lead_s:g}"
     if args.manual_start:
         policy_name += "+manual-start"
     if params.ahead_cone_cost is not None:
@@ -692,6 +793,8 @@ def main() -> int:
         policy_name += "+trail-cone-jump"
     if params.strip_jump_commit_s is not None:
         policy_name += f"+jump-commit{params.strip_jump_commit_s:g}"
+    if params.early_post_strip_jump:
+        policy_name += "+early-post-strip-jump"
     if params.cornered_exit:
         policy_name += "+cornered-exit"
     if params.trail_stay_jump:
@@ -722,7 +825,7 @@ def main() -> int:
         stop_before_standstill_s=args.stop_before_standstill_s,
         manual_vault=args.manual_vault,
         manual_trail_assist=args.manual_trail_assist,
-        quick_strip_keys=args.quick_strip_keys,
+        quick_strip_keys=args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault,
         manual_start=args.manual_start,
         restart_in_page=args.restart_in_page,
     )
@@ -736,19 +839,39 @@ def main() -> int:
     if args.manual_vault:
         print(
             "Manual vault: send vault lane keys by hand while the car is in the air"
-            + (", except for the enabled quick post-strip vault experiment. " if args.quick_strip_keys else ". ")
+            + (", except for the enabled post-strip vault experiment. "
+               if args.quick_strip_keys or args.single_strip_vault else ". ")
             + "Where the car lands is read off the camera."
         )
     if args.manual_start:
         print("Manual opening: drive yourself; press H after your third vault and landing to hand over.")
-    if args.manual_trail_assist:
+    if args.manual_trail_assist and not args.unattended_vault:
         print("Manual double trail: enter the adjacent trail after the strip; steer out when the advisor jumps.", flush=True)
+    if args.unattended_vault:
+        print("Unattended vault: manual double-trail waiting is disabled; input tracking remains active.", flush=True)
+    if args.auto_double_trail:
+        lead = params.auto_trail_jump_lead_s * 1000
+        print(
+            f"Auto double trail: from {params.auto_trail_from_km:g} km, single post-strip vaults plus trail jumps "
+            f"{abs(lead):g} ms {'before' if lead >= 0 else 'after'} the one-car-length target with one arrow "
+            f"{params.auto_vault_gap_s * 1000:g} ms later.", flush=True,
+        )
     if args.quick_strip_keys:
         gap_label = "random 101-112 ms" if args.quick_cross_gap_ms is None else f"{args.quick_cross_gap_ms:g} ms"
         print(
             f"Quick keys: targeting 5 ms from jump to first arrow, random 102-112 ms between vault arrows, "
-            f"and {gap_label} crossing gaps "
-            "after the first downhill; actual timing is recorded.", flush=True,
+            f"and {gap_label} first-leg crossing gaps; automatic vaults start after the first downhill. "
+            "Actual timing is recorded.", flush=True,
+        )
+    elif args.quick_trail_crossing:
+        gap_label = "random 101-112 ms" if args.quick_cross_gap_ms is None else f"{args.quick_cross_gap_ms:g} ms"
+        print(f"Quick trail crossings: targeting {gap_label} on the first leg.", flush=True)
+    if args.single_strip_vault:
+        print(
+            f"Single post-strip vault: targeting one arrow {params.auto_vault_gap_s * 1000:g} ms after the jump, "
+            f"then a safe return {params.auto_vault_gap_s * 1000:g} ms later if the original lane's next obstacle is further; "
+            "from 14 s until 1239 km; "
+            "manual double-trail control is unchanged. Actual timing is recorded.", flush=True,
         )
     best_time: float | None = None
     consecutive_errors = 0
@@ -764,14 +887,19 @@ def main() -> int:
                     break
                 # reset() has restarted the game (or closed the browser if it could not): try the next run.
                 continue
-            if args.quick_strip_keys:
-                advisor.params = with_quick_vault_gap(with_quick_cross_gap(advisor.params, args.quick_cross_gap_ms))
+            if args.quick_strip_keys or args.quick_trail_crossing:
+                advisor.params = with_quick_cross_gap(advisor.params, args.quick_cross_gap_ms)
                 gap_ms = advisor.params.quick_cross_gap_s * 1000
-                vault_ms = advisor.params.quick_vault_gap_s * 1000
-                print(f"Run {run}: crossing target {gap_ms:g} ms; vault arrow target {vault_ms:g} ms", flush=True)
+                if args.quick_strip_keys:
+                    advisor.params = with_quick_vault_gap(advisor.params)
+                    vault_ms = advisor.params.quick_vault_gap_s * 1000
+                    print(f"Run {run}: crossing target {gap_ms:g} ms; vault arrow target {vault_ms:g} ms", flush=True)
+                else:
+                    print(f"Run {run}: crossing target {gap_ms:g} ms", flush=True)
                 if env.recorder is not None:
                     env.recorder.event(f"quick crossing target {gap_ms:g} ms")
-                    env.recorder.event(f"quick vault arrow target {vault_ms:g} ms")
+                    if args.quick_strip_keys:
+                        env.recorder.event(f"quick vault arrow target {vault_ms:g} ms")
             advisor.reset()
             metrics = DrivingMetrics()
             total_reward = 0.0
@@ -781,9 +909,10 @@ def main() -> int:
                 observation_delay_s = None
                 fast_actions = ()
                 fast_gap_s = 0.005
+                fast_jump_gap_s = None
                 if args.manual_start and not env.handover_ready():
                     action, press_delay_s, key_gap_s = 0, 0.0, None
-                elif args.quick_strip_keys and env.fast_keys_pending:
+                elif (args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault) and env.fast_keys_pending:
                     action, press_delay_s, key_gap_s = 0, 0.0, None
                 elif model is not None:
                     action, _ = model.predict(obs, deterministic=not args.stochastic)
@@ -795,12 +924,14 @@ def main() -> int:
                     observation_delay_s = advisor.observation_delay_s
                     fast_actions = advisor.fast_actions
                     fast_gap_s = advisor.fast_gap_s
+                    fast_jump_gap_s = advisor.fast_jump_gap_s
                     metrics.note_advice(advisor.note)
                     if advisor.note and env.recorder is not None:
                         env.recorder.event(advisor.note)
                 obs, reward, terminated, truncated, info = env.step(
                     int(action), press_delay_s, key_gap_s, observation_delay_s=observation_delay_s,
                     fast_actions=fast_actions, fast_gap_s=fast_gap_s,
+                    fast_jump_gap_s=fast_jump_gap_s,
                 )
                 if info.get("action_cancelled_for_manual_input"):
                     advisor.cancel_manual_overlap()

@@ -183,6 +183,26 @@ class ObservationSpaceTests(unittest.TestCase):
 
 
 class ManualTrailInputTests(unittest.TestCase):
+    def test_single_vault_schedules_one_arrow_50_ms_after_jump(self):
+        env = BrowserRacingEnv(manual_vault=True, manual_trail_assist=True, quick_strip_keys=True)
+        env._page, env._context, env._cdp = mock.Mock(), mock.Mock(), mock.Mock()
+        env._player_lane.lane = 1
+        clock, keydowns = [10.0], []
+
+        def send(method, event):
+            if event["type"] == "keyDown":
+                keydowns.append((event["code"], clock[0]))
+            clock[0] += 0.001
+
+        env._cdp.send.side_effect = send
+        with mock.patch("browser_env.time.perf_counter", side_effect=lambda: clock[0]), \
+             mock.patch("browser_env.time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            env._send_fast_actions((3, 2), 0.05)
+
+        self.assertEqual([key for key, _ in keydowns], ["Space", "ArrowDown"])
+        self.assertAlmostEqual(keydowns[1][1] - keydowns[0][1], 0.05)
+        self.assertTrue(env.fast_keys_pending)
+
     def test_quick_vault_schedules_jump_and_arrow_gaps_separately(self):
         env = BrowserRacingEnv(manual_vault=True, manual_trail_assist=True, quick_strip_keys=True)
         env._page, env._context, env._cdp = mock.Mock(), mock.Mock(), mock.Mock()
@@ -202,6 +222,26 @@ class ManualTrailInputTests(unittest.TestCase):
         self.assertEqual([key for key, _ in keydowns], ["Space", "ArrowDown", "ArrowUp"])
         self.assertAlmostEqual(keydowns[1][1] - keydowns[0][1], 0.005)
         self.assertAlmostEqual(keydowns[2][1] - keydowns[1][1], 0.107)
+
+    def test_return_vault_sends_both_gaps_100_ms_without_changing_quick_vault_timing(self):
+        env = BrowserRacingEnv(manual_vault=True, manual_trail_assist=True, quick_strip_keys=True)
+        env._page, env._context, env._cdp = mock.Mock(), mock.Mock(), mock.Mock()
+        env._player_lane.lane = 1
+        clock, keydowns = [10.0], []
+
+        def send(method, event):
+            if event["type"] == "keyDown":
+                keydowns.append((event["code"], clock[0]))
+            clock[0] += 0.001
+
+        env._cdp.send.side_effect = send
+        with mock.patch("browser_env.time.perf_counter", side_effect=lambda: clock[0]), \
+             mock.patch("browser_env.time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            env._send_fast_actions((3, 2, 1), 0.1, jump_gap_s=0.1)
+
+        self.assertEqual([key for key, _ in keydowns], ["Space", "ArrowDown", "ArrowUp"])
+        self.assertAlmostEqual(keydowns[1][1] - keydowns[0][1], 0.1)
+        self.assertAlmostEqual(keydowns[2][1] - keydowns[1][1], 0.1)
 
     def test_manual_keys_update_lane_without_replaying_automated_events(self):
         env = BrowserRacingEnv(manual_vault=True, manual_trail_assist=True)

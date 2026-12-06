@@ -643,13 +643,17 @@ class BrowserRacingEnv(gym.Env):
     def fast_keys_pending(self) -> bool:
         return self._fast_lane_pending
 
-    def _send_fast_actions(self, actions: Sequence[int], gap_s: float = 0.005) -> None:
+    def _send_fast_actions(
+        self, actions: Sequence[int], gap_s: float = 0.005, *, jump_gap_s: float | None = None
+    ) -> None:
         if self._page is None or self._context is None:
             raise RuntimeError("The fast-key experiment requires an open browser.")
         if len(actions) not in (2, 3) or any(action not in config.KEY_BINDINGS for action in actions):
             raise ValueError("Invalid fast-key sequence.")
         if not 0.005 <= gap_s <= self.action_cooldown_s:
             raise ValueError("Fast key gap must be between 5 ms and the normal cooldown.")
+        if jump_gap_s is not None and not 0.005 <= jump_gap_s <= self.action_cooldown_s:
+            raise ValueError("Fast jump gap must be between 5 ms and the normal cooldown.")
         if self._player_lane.lane is None:
             raise PlaywrightError("Cannot send fast keys without a known player lane.")
         if self._cdp is None:
@@ -678,7 +682,8 @@ class BrowserRacingEnv(gym.Env):
                     completed = time.perf_counter()
                     commands.append((code, started, completed))
                 self._player_lane.press(action, started, self._landing_after_s())
-                deadline = started + (0.005 if action == 3 and len(actions) == 3 else gap_s)
+                jump_gap = (0.005 if len(actions) == 3 else gap_s) if jump_gap_s is None else jump_gap_s
+                deadline = started + (jump_gap if action == 3 else gap_s)
         finally:
             self._page.evaluate(CONTROL_INPUT_BURST_END_SCRIPT, keys)
             if recorder is not None:
@@ -754,6 +759,7 @@ class BrowserRacingEnv(gym.Env):
     def step(
         self, action: int, press_delay_s: float = 0.0, min_gap_s: float | None = None,
         observation_delay_s: float | None = None, fast_actions: Sequence[int] = (), fast_gap_s: float = 0.005,
+        fast_jump_gap_s: float | None = None,
     ) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, Any]]:
         """Press the action's key (held back `press_delay_s` after the step starts, to time it within the step).
 
@@ -797,7 +803,7 @@ class BrowserRacingEnv(gym.Env):
                     # When the key actually goes, which a delayed key no longer shows from the step times.
                     self.recorder.event(f"key {ACTION_LABELS[action]}")
                 if fast_actions:
-                    self._send_fast_actions((action, *fast_actions), fast_gap_s)
+                    self._send_fast_actions((action, *fast_actions), fast_gap_s, jump_gap_s=fast_jump_gap_s)
                 else:
                     recorder = self.recorder if self.manual_vault else None
                     before = recorder.elapsed() if recorder is not None else 0.0

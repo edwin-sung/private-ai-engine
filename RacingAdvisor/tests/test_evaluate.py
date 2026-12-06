@@ -23,7 +23,7 @@ from evaluate import (
     with_trail_timing,
     with_vault_strips,
 )
-from strategy import AdvisorParams, LaneView
+from strategy import AdvisorParams, LaneView, StrategyAdvisor
 from vision_utils import HudState
 
 
@@ -155,6 +155,14 @@ class OptionCheckTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--vault-strip-margin-s requires --policy heuristic", message)
 
+    def test_early_post_strip_jump_is_heuristic_only_and_opt_in(self):
+        code, message = self.refused("model.zip", "--allow-live-runs", "--early-post-strip-jump")
+        self.assertEqual(code, 2)
+        self.assertIn("--early-post-strip-jump requires --policy heuristic", message)
+        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
+            self.env_kwargs("--early-post-strip-jump")
+        self.assertTrue(advisor.call_args.args[0].early_post_strip_jump)
+
     def test_refuses_page_diagnostics_without_telemetry_to_save_them_with(self):
         code, message = self.refused("--policy", "heuristic", "--allow-live-runs", "--page-diagnostics")
 
@@ -179,6 +187,102 @@ class OptionCheckTests(unittest.TestCase):
         )
         self.assertEqual(code, 2)
         self.assertIn("--quick-strip-keys requires", message)
+
+    def test_quick_trail_crossing_requires_manual_assist_and_telemetry(self):
+        code, message = self.refused(
+            "--allow-live-runs", "--policy", "heuristic", "--manual-vault",
+            "--manual-trail-assist", "--quick-trail-crossing",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--quick-trail-crossing requires", message)
+
+    def test_quick_trail_crossing_enables_fast_input_without_automatic_vaults(self):
+        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
+            kwargs = self.env_kwargs(
+                "--manual-vault", "--manual-trail-assist", "--telemetry", "--quick-trail-crossing",
+                "--quick-cross-gap-ms", "107",
+            )
+        self.assertTrue(kwargs["quick_strip_keys"])
+        self.assertTrue(advisor.call_args.args[0].quick_trail_crossing)
+        self.assertFalse(advisor.call_args.args[0].quick_strip_keys)
+
+    def test_single_strip_vault_requires_manual_assistance_and_telemetry(self):
+        code, message = self.refused(
+            "--allow-live-runs", "--policy", "heuristic", "--manual-vault",
+            "--manual-trail-assist", "--single-strip-vault",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--single-strip-vault requires", message)
+
+    def test_single_strip_vault_enables_fast_input_and_combines_with_trail_crossing(self):
+        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
+            kwargs = self.env_kwargs(
+                "--manual-vault", "--manual-trail-assist", "--telemetry",
+                "--quick-trail-crossing", "--single-strip-vault",
+            )
+        self.assertTrue(kwargs["quick_strip_keys"])
+        self.assertTrue(advisor.call_args.args[0].single_strip_vault)
+        self.assertTrue(advisor.call_args.args[0].quick_trail_crossing)
+        self.assertFalse(advisor.call_args.args[0].quick_strip_keys)
+
+    def test_single_strip_vault_rejects_the_two_arrow_experiment(self):
+        code, message = self.refused(
+            "--allow-live-runs", "--policy", "heuristic", "--manual-vault", "--manual-trail-assist",
+            "--telemetry", "--quick-strip-keys", "--single-strip-vault",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--single-strip-vault cannot be combined", message)
+
+    def test_unattended_vault_keeps_input_tracking_but_does_not_wait_for_manual_trail_entry(self):
+        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
+            kwargs = self.env_kwargs(
+                "--manual-vault", "--manual-trail-assist", "--telemetry", "--single-strip-vault",
+                "--unattended-vault",
+            )
+        self.assertTrue(kwargs["manual_trail_assist"])
+        self.assertFalse(advisor.call_args.args[0].manual_trail_assist)
+        self.assertTrue(advisor.call_args.args[0].single_strip_vault)
+
+    def test_unattended_vault_requires_single_strip_vault(self):
+        code, message = self.refused("--allow-live-runs", "--policy", "heuristic", "--unattended-vault")
+        self.assertEqual(code, 2)
+        self.assertIn("--unattended-vault requires --single-strip-vault", message)
+
+    def test_auto_double_trail_requires_unattended_vault_and_sets_the_jump_lead(self):
+        code, message = self.refused("--allow-live-runs", "--policy", "heuristic", "--auto-double-trail")
+        self.assertEqual(code, 2)
+        self.assertIn("--auto-double-trail requires --unattended-vault", message)
+        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
+            self.env_kwargs(
+                "--manual-vault", "--manual-trail-assist", "--telemetry", "--single-strip-vault",
+                "--unattended-vault", "--auto-double-trail", "--auto-trail-jump-lead-s", "-0.05",
+            )
+        self.assertTrue(advisor.call_args.args[0].auto_double_trail)
+        self.assertEqual(advisor.call_args.args[0].auto_trail_jump_lead_s, -0.05)
+        code, message = self.refused(
+            "--allow-live-runs", "--policy", "heuristic", "--manual-vault", "--manual-trail-assist", "--telemetry",
+            "--single-strip-vault", "--unattended-vault", "--auto-double-trail", "--auto-trail-jump-lead-s", "-0.06",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--auto-trail-jump-lead-s requires", message)
+
+    def test_vault_key_gap_sets_single_arrow_timing_and_rejects_invalid_requests(self):
+        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
+            self.env_kwargs(
+                "--manual-vault", "--manual-trail-assist", "--telemetry", "--single-strip-vault",
+                "--vault-key-gap-ms", "5",
+            )
+        self.assertEqual(advisor.call_args.args[0].auto_vault_gap_s, 0.005)
+        for options in (
+            ("--vault-key-gap-ms", "5"),
+            ("--single-strip-vault", "--vault-key-gap-ms", "0"),
+            ("--single-strip-vault", "--vault-key-gap-ms", "351"),
+            ("--single-strip-vault", "--vault-key-gap-ms", "nan"),
+        ):
+            with self.subTest(options=options):
+                code, message = self.refused("--allow-live-runs", "--policy", "heuristic", *options)
+                self.assertEqual(code, 2)
+                self.assertIn("--vault-key-gap-ms requires", message)
 
     def test_quick_cross_gap_requires_the_experiment_and_valid_bounds(self):
         for options in (

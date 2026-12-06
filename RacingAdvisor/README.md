@@ -111,11 +111,11 @@ lane tracker; a missing observer, dropped events or ambiguous overlap with an au
 For visible manual-vault or manual-start runs, the harness brings the game page forward before each start or restart
 and checks that it has focus. If the operating system prevents focus, the start is refused and an error is reported.
 
-With `--manual-vault --manual-trail-assist --telemetry --quick-strip-keys`, an experiment runs after the first
-downhill and before 1,200 km (an approximate first-leg boundary). It adds out-and-back lane keys to an existing
+With `--manual-vault --manual-trail-assist --telemetry --quick-strip-keys`, an experiment adds out-and-back lane keys to an existing
 post-strip obstacle jump when an adjacent rival is measured, targeting 5 ms from jump to the first arrow and a
-random 102–112 ms between the two arrows on each run. It can also send
-two same-direction keys when leaving a distant trail for a strip. Each run randomly chooses one target gap from
+random 102–112 ms between the two arrows on each run, after the first downhill and before 1,200 km (an approximate
+first-leg boundary). It can also send two same-direction keys when leaving a distant trail for a strip on the first
+leg, including before the downhill but not during it. Each run randomly chooses one target gap from
 101–112 ms; `--quick-cross-gap-ms` overrides it with a fixed target for testing. This opt-in experiment is an exception to
 `--manual-vault`'s normal rule that the player sends the vault lane keys. Its planner still requires reaching the strip
 in full; a short trail benefit is enough. Actual key timings are recorded in telemetry and can exceed 5 ms because
@@ -123,6 +123,58 @@ of browser and operating-system scheduling. Rapid events do not prove that the g
 awarded a vault. The planner leaves extra time to confirm the actual lane and, if necessary, attempt a normal
 correction before the strip arrives. Automated control waits for two matching camera lane readings after a fast
 sequence; failure to confirm the lane stops the run with an error.
+
+Use `--quick-trail-crossing` instead of `--quick-strip-keys` to enable the same rapid trail-to-strip crossings
+without automatic post-strip vault arrows. The manual double-trail handover is unchanged. The planner can take a
+shorter detour to a trail two lanes from a strip, but still requires a route to the whole strip. Cone-trail jumps
+remain subject to the existing `--trail-cone-jump` safety and full-strip checks. Combined with `--steady-lanes`,
+an explicitly set `--trail-join-hold-s` also applies to optional trail joins, allowing quicker trail joining while
+retaining the preference for jumping obstacles, except after an automatic fallback move to the middle.
+
+With `--early-post-strip-jump`, a jump for a short obstacle after a strip targets 5 ms after estimated full-strip
+clearance, including the existing clearance buffer. It waits longer if needed to avoid landing on the obstacle or
+until the jump re-arms, and still refuses to jump before an unfinished strip. The manual double-trail wait gives
+way to such a jump when an obstacle is close. In manual-vault mode, the same option also jumps after a measured
+strip when a tracked long obstacle (a likely rival) is nearby in an adjacent lane, even without a cone ahead.
+It targets 5 ms after buffered clearance, but skips the jump if the key cannot reach the game within 150 ms of
+clearance, the strip end is unknown, or the own-lane landing and upcoming-strip checks reject it. With manual
+trail assistance it yields control to the player during that jump; no vault arrow is sent. It does not interrupt
+an already-entered manual double trail. Actual timing and rival identification depend on vision and scheduling
+and are not guaranteed.
+
+Add `--single-strip-vault` to try an automatic arrow toward a measured adjacent rival 50 ms after an existing
+post-strip obstacle jump. The advisor compares the next obstacle arrivals after landing in the original and
+target lanes. If the original lane's next obstacle comes later, it sends a return arrow after the same gap,
+provided the return completes before landing, the original lane leaves time to re-arm and jump again,
+and the existing vault landing/stray-lane checks and upcoming-strip checks pass. Otherwise it keeps one arrow.
+It starts at HUD time 14 s and stops at 1,239 km;
+these approximate the requested car and ferry boundaries, not exact detection. It requires manual trail
+assistance and telemetry, can be combined with `--quick-trail-crossing`, and cannot be combined with
+`--quick-strip-keys`. It requires estimated strip clearance by the jump rather than a HUD pickup update, which can
+arrive afterward. The target lane must be predicted clear at landing and not contain a conflicting strip;
+these estimates do not guarantee safety or a vault bonus. Manual double-trail entry and exit are unchanged.
+Near-simultaneous manual jump and lane inputs have also produced visible lift and lane changes; a 100 ms wait
+is not a universal requirement. Use `--vault-key-gap-ms` to compare jump-to-arrow targets from 5 to 350 ms;
+the default remains 50 ms. The same target applies to conditional return arrows and automatic trail exits.
+For example, `--vault-key-gap-ms 100` sends jump, arrow at +100 ms, and a conditional return at +200 ms.
+Actual input timing and the camera-confirmed lane are recorded; neither proves a vault bonus.
+Add `--unattended-vault` to skip waiting for manual double-trail entry during this experiment while retaining
+input tracking. It requires `--single-strip-vault`.
+
+With `--auto-double-trail --unattended-vault`, the single post-strip vault also runs from approximately
+Calais (1,239 km), and an already-joined trail can be held until a jump and single-arrow exit into a safe
+neighbour. After jumping over the rear car into the cars' lane, the advisor holds that lane through landing
+and drafting, then jumps at roughly one measured front-car length behind the front car's rear.
+`--auto-trail-jump-lead-s` shifts that distance-based target earlier or later, from -50 to 300 ms
+(default -30 ms, slightly later). The car must still be at least half risen when it reaches the rival.
+The exit arrow uses `--vault-key-gap-ms` (5 ms for the near-simultaneous experiment).
+This uses visible trail and rival measurements, not guaranteed double-car classification or a confirmed vault bonus.
+Strip priority and landing checks remain in effect.
+
+During the approximate ferry crossing (1,199–1,239 km), airborne two-lane strip plans require long obstacles
+in the middle and destination lanes to be clear for an extra 150 ms around the crossing. The destination is
+checked again before the second key. This experimental margin is not a measured ferry hitbox or a guarantee of
+clearance; unknown HUD distance leaves the normal planner in effect.
 
 With `--manual-start`, the advisor sends no steering or jump keys during the opening. The player drives and
 presses **H** after the desired vaults and landing; after two matching camera lane readings, the advisor takes
@@ -310,11 +362,11 @@ Optional run flags:
 - `--ground-long-px PIXELS` (`evaluate.py` with `--policy heuristic`): when nothing clears an obstacle at least this long (30 to 60 px), stay on the ground instead of jumping as it arrives. Rival cars are 26-29 px and the ferry boat at Calais 37-38 px; jumps over the boat came down on the crate behind it, so 34 keeps the advisor off it. Off by default; the `model` suffix is `+ground-long34`.
 - `--vault-strip-margin-s SECONDS` (`evaluate.py` with `--policy heuristic`): vault a rival car with a strip in sight as long as no strip is in the way of the vault, 0 to 0.5 (see "Vaults"). Off by default; the `model` suffix is `+vault-strips0.1`. It is expected to change nothing: replaying 40 saved runs found no extra vault at any margin.
 - `--side-vault-s SECONDS` (`evaluate.py` with `--policy heuristic`): with nothing else to do, jump without a lane key so that a rival car passing in a neighbouring lane stops overlapping the car this long after the landing (-0.05 to 0.2), and time cone jumps the same way where the cone still clears with 0.03 s to spare; logged as `side vault` events. Off by default; the `model` suffix is `+side-vault0.06`. One live run at 0.06 (2 Dec 2026, 17:19) did worse than the run before it without the flag: 1475 km against 1477 km at the 133 s hard stop, 3 hits against 1, 33 of 35 strips against 35 of 35, and no vault in either.
-- `--trail-join-hold-s SECONDS` (`evaluate.py` with `--policy heuristic`): join a rival's trail in a neighbouring lane as soon as this long after the last lane change (0.3 to 1.5), even back the way the car came, instead of after 1.5 s, or 2.0 s for a reversal. Off by default; the `model` suffix is `+trail-join0.6`. Not yet tried in a live run.
+- `--trail-join-hold-s SECONDS` (`evaluate.py` with `--policy heuristic`): join a rival's trail in a neighbouring lane as soon as this long after the last lane change (0.3 to 1.5), even back the way the car came, instead of after 1.5 s, or 2.0 s for a reversal. With `--steady-lanes`, the hold is skipped for a safe trail appearing after an automatic fallback move to the middle. Off by default; the `model` suffix is `+trail-join0.6`.
 - `--manual-vault` (`evaluate.py` with `--policy heuristic`): a player at the keyboard makes the vaults by hand, pressing the lane key into the lane of a rival car beside the car and the key back while the car is in the air from one of the advisor's jumps. The advisor then sends no vault keys of its own (no air vault or keyed vault), only the jumps, though it still steers onto a strip from the air where only that reaches it in full (15 of the 23 lane keys sent in the air over 5 replayed runs). Hand-pressed keys never reach the lane tracker's reckoning, so from 0.05 s after the landing (worked out from the speed) until 0.6 s after it, two looks in a row of the camera (about 0.1-0.2 s) settle which lane the car landed in, instead of the five needed otherwise, and the advisor carries on from there. Looks of the camera in the last 0.3 s of the flight count toward those, with one look more, so a landing lane seen in the air is taken at the first look on the ground, before the advisor sends a key from the lane the jump left (the cause of 7 of the 19 hits in a 20-run batch). Press the vault keys only in the air: a key pressed by hand on the ground still needs the five looks to be noticed. With `--side-vault-s`, it also jumps as rival cars pass beside the car where that is safe, which gives the hand-made vaults more chances. Off by default; the `model` suffix is `+manual-vault`. Click the game window's title bar before pressing keys, and do not close the window during a run: that counts as an environment error.
 - `--opening-vault-s SECONDS` (`evaluate.py` with `--policy heuristic`, needs `--side-vault-s`): up to this run time (0 to 30), a cone in the car's lane with a rival car passing in a neighbouring lane is jumped beside the rival instead of dodged, the way the owner vaults the first rival at 6.7-6.8 s (all three of his runs) and the second at about 12.0-12.2 s (two of them). Where the side-vault timing of `--side-vault-s` has the rival clear the car just after the landing, the car stays in its lane until the jump is due, then jumps, logged as `side vault ... opening`; while a long object beside the car has not yet been seen for the three looks a rival needs, the car waits in its lane as long as a dodge is still in time; and once it has stayed for a cone, it jumps that cone (as a dodge would) when a dodge comes too late, even if the rival is lost from sight. Ruled out where the jump would cross a strip in the car's lane. Replaying the openings of the 20-run batch of 3 Dec 2026, the dodge that took the place of a vault beside a rival changed to a stay in 3 runs, and to a stay before the same jump in a fourth and in the restarted opening of one of the three; 3 others did not change (in one of them, at 5.2 s, the rival was still 1.2 s ahead). In the next live batch of 20 runs at 14 (3 Dec 2026, with `--manual-vault`, `--side-vault-s 0.06`, `--stop-on-hit` and the lane options), 6 reached the 134 s hard stop with no hit, against 2 of 20 in that batch, and none hit within the 14 s (the earliest hit came at 17.1 s), against 10 within the first 8 s; the clean runs were no faster (1,479 km at 132.62-133.02 s). Off by default; the `model` suffix is `+opening-vault14`.
 - `--ahead-cone-cost SCORE` (`evaluate.py` with `--policy heuristic`): count every cone or piece of debris in sight ahead in a lane (anything short enough to jump, so not rival cars) against the lane by this much (0 to 1.5). A dodge then picks the lane with fewer cones down the line, a trail is joined in the lane where fewest come, and with nothing else to do the car moves to a free neighbour with fewer cones that scores `switch_margin` (1.0) better, never away from the lane where the next strip most likely appears. Without it, the zone danger alone compares lanes, and that is capped per zone however many cones it holds. Off by default; the `model` suffix is `+ahead-cone0.5`.
-- `--trail-reach-lanes {1,2}` (`evaluate.py` with `--policy heuristic`): how many lane changes away a rival's trail is still drafted (default 1). At 2, a car in an edge lane with no trail beside it steps into a free middle lane toward a trail in the far edge lane (and joins it after the trail-join hold), and on the way to a strip two lane changes from a trail, the car drafts the trail first and crosses both lanes as late as still lines it up for the strip, rather than waiting in the strip's lane. The `model` suffix is `+trail-reach2`.
+- `--trail-reach-lanes {1,2}` (`evaluate.py` with `--policy heuristic`): how many lane changes away a rival's trail is still drafted (default 1). At 2, a car in an edge lane with no trail beside it steps into a free middle lane toward a trail in the far edge lane (and normally joins it after the trail-join hold), and on the way to a strip two lane changes from a trail, the car drafts the trail first and crosses both lanes as late as still lines it up for the strip, rather than waiting in the strip's lane. The `model` suffix is `+trail-reach2`.
 - `--trail-cone-jump` (`evaluate.py` with `--policy heuristic`): drafting a rival's trail with a strip coming in another lane, the car otherwise leaves the trail before a cone in it and waits in the strip's lane. With this, it jumps the cone at the last safe moment (the key reaches the game `strip_jump_lead_s`, 0.10 s, before it) and stays in the trail, then switches late from there, in the air or once landed. It does so only when a plan from that jump still lines the car up for the same strip in full and sends its key at least `detour_draft_s` (0.3 s) later, and the trail lane is clear from the landing until the car is out of it with the rival-exit margin to spare. On a scripted road (cone at 1.6 s, strip at 2.4 s), the car stays in the trail about 0.6 s longer and is lined up 0.06 s before the strip. Each such jump is logged as a `trail cone jump` event. Off by default; the `model` suffix is `+trail-cone-jump`.
 - `--strip-jump-commit-s SECONDS` (`evaluate.py` with `--policy heuristic`): a timed jump (off a strip at its end, over a cone in a trail, after a cornered-exit hop or a landing) whose key is due less than this (0 to 0.5) after the earliest one is sent from this look, delayed within the step, rather than left to a later look whenever that is at least 1.5 steps away. The game hitches at the same places on the course (about 902 and 1,371 km), and the look after such a wait can come 0.17-0.24 s late off a stale frame: in the 20-run batch of 3 Dec 2026, 3 of 446 waits were followed by such a look, and 2 of those ended on the cone (055808Z and 060015Z, at about 119.4 s). Replaying their telemetry at 0.3, both jump from the earlier look, with the key delayed 0.26 and 0.19 s; over the 20 runs 306 decisions change, with no measurable difference in near misses. Off by default; the `model` suffix is `+jump-commit0.3`.
 - `--cornered-exit` (`evaluate.py` with `--policy heuristic`): with a rival car coming in the car's own lane (too long to jump and, with `--ground-long-px`, shorter than that, so not the ferry boat at Calais), no neighbour free and no strip plan that leaves the rival `rival_exit_margin_s` (0.15 s) to spare, the car hops into a neighbouring lane ahead of a cone there at the last look that still can, logged as `hop exit`, unless it can get into that lane behind the cone with that margin to spare. It jumps the cone at least `sequence_gap_s` (0.18 s) after the lane key, aimed at the middle of the window of clean jumps and after any strip in that lane has passed, logged as `hop jump`. A squeeze into a lane only to jump what comes next there likewise jumps `sequence_gap_s` after its lane key rather than after the key cooldown (0.35 s). In the 20-run batch of 3 Dec 2026, 3 hits came of a rival car reading 0.14 s closer than a look earlier: at 903 km in 055700Z and 060403Z, and after a trail detour in 062245Z, where the squeeze came 0.03 s too late. Replaying that batch's telemetry, the option changes only those three looks (hop exits at about 59.45 s, the squeeze at 17.56 s); with the car put in the hop lane from then on, the hop jump follows the lane key by 0.18 s or more and lands before the strip in that lane. A limit on trail detours was not added for 062245Z: 1 of the batch's 63 detours ended in a hit, and nothing told it apart from the others. Off by default; the `model` suffix is `+cornered-exit`.
@@ -329,10 +381,15 @@ Optional run flags:
   landing and escape checks (and its `trail stay jump` / `trail air exit` event names), including outside trails;
   it does not try to jump rival cars or override necessary escapes. While drafting, jumps keep the drafting boost.
   Moves solely for fewer cones ahead or an unseen predicted strip are suppressed. Optional trail joins use the
-  normal minimum hold (1.5 s) and reversal hold (2 s), overriding `--trail-join-hold-s`; the far-trail reachability
-  check uses the same hold. Visible strip plans, trail detours toward them, emergency dodges and their timed
+  normal minimum hold (1.5 s) and reversal hold (2 s), overriding `--trail-join-hold-s` unless
+  `--quick-trail-crossing` is also enabled; the far-trail reachability check uses the same hold. After an
+  automatic fallback move to the middle, a newly visible safe trail can instead be joined once the lane change
+  and key cooldown permit. Visible strip
+  plans, trail detours toward them, emergency dodges and their timed
   crossings remain higher priority and may still require rapid lane changes. Existing scoring still chooses
-  between safe adjacent lanes when a move is needed. Off by default; the `model` suffix is `+steady-lanes`.
+  between safe adjacent lanes when a move is needed. If no visible strip or trail plan takes priority, it moves one
+  safe lane toward the middle when outside it, to keep either edge reachable with one lane change. Off by default;
+  the `model` suffix is `+steady-lanes`.
   First live check (3 Dec 2026, telemetry `20261203T142003Z`): 46 lane changes, 84 jumps, no hits and all 35
   encountered strips collected, against 84 lane changes, 78 jumps, no hits and 36/36 strips in the preceding
   clean run. Both stopped at 1,479 km at 134 s; drafting fell from 17.67 s to 15.27 s. This verifies fewer lane
