@@ -94,12 +94,35 @@ Automated key commands have start/end intervals. Same-key events overlapping tho
 alignment uncertainty, are labelled `automation-window`: they cannot distinguish an automated key from a
 simultaneous manual key. Other events are `manual-candidate`, not proof of intent or a successful vault.
 Clock uncertainty, dropped events and unavailable capture are reported explicitly. No extra browser calls
-are made per key; the buffer is read once before closing the page.
+are made per key unless `--manual-trail-assist` is enabled; otherwise the buffer is read once before closing the page.
 
 These are demonstrations for review, not automatic parameter updates. Review candidate interventions against
 the adjacent captures, HUD outcomes, strip completion and surrounding automated keys before proposing a
 context-specific correction. Do not copy failed or ambiguous interventions or relax strip priority.
 Older telemetry without `inputs` cannot reliably reconstruct physical key timing.
+
+With `--manual-vault --manual-trail-assist`, the player enters an adjacent double-car trail after completing a strip.
+When the advisor recognizes the pair, it waits without steering or jumping while the player drafts between the cars,
+then jumps near the measured front car. The player supplies the exit lane key. The advisor does not enter or leave
+the trail for the player, and holds while a front-car measurement is unavailable. A strip two lanes from the trail
+takes priority. Pair detection and timing depend on visible camera observations and are not guaranteed.
+The option requires a visible heuristic run. It reads trusted gameplay key events during the run to synchronize the
+lane tracker; a missing observer, dropped events or ambiguous overlap with an automated key ends the run with an error.
+For visible manual-vault or manual-start runs, the harness brings the game page forward before each start or restart
+and checks that it has focus. If the operating system prevents focus, the start is refused and an error is reported.
+
+With `--manual-vault --manual-trail-assist --telemetry --quick-strip-keys`, an experiment runs after the first
+downhill and before 1,200 km (an approximate first-leg boundary). It adds out-and-back lane keys to an existing
+post-strip obstacle jump when an adjacent rival is measured, targeting 5 ms from jump to the first arrow and a
+random 102–112 ms between the two arrows on each run. It can also send
+two same-direction keys when leaving a distant trail for a strip. Each run randomly chooses one target gap from
+101–112 ms; `--quick-cross-gap-ms` overrides it with a fixed target for testing. This opt-in experiment is an exception to
+`--manual-vault`'s normal rule that the player sends the vault lane keys. Its planner still requires reaching the strip
+in full; a short trail benefit is enough. Actual key timings are recorded in telemetry and can exceed 5 ms because
+of browser and operating-system scheduling. Rapid events do not prove that the game applied both lane changes or
+awarded a vault. The planner leaves extra time to confirm the actual lane and, if necessary, attempt a normal
+correction before the strip arrives. Automated control waits for two matching camera lane readings after a fast
+sequence; failure to confirm the lane stops the run with an error.
 
 With `--manual-start`, the advisor sends no steering or jump keys during the opening. The player drives and
 presses **H** after the desired vaults and landing; after two matching camera lane readings, the advisor takes
@@ -299,7 +322,7 @@ Optional run flags:
 - `--vault-land-far` (`evaluate.py` with `--policy heuristic`, experiment): make an air vault where either the car's own lane or the rival's lane is clear to land in, and land in whichever has its next obstacle further away, staying over the rival's lane to land in front of it where that lane is the clearer. Off by default; the `model` suffix is `+vault-land-far`.
 - `--air-trail` (`evaluate.py` with `--policy heuristic`, experiment): in the air with no strip within `strip_reach_s` (3 s), steer into a neighbouring lane onto a rival car's trail (one-lane moves only), logged as `air trail N D` (lane, planned drafting in seconds). The key goes out in the air. The trail lane must be clear from when the car is over it until the rival, which must come at least `air_trail_min_s` (0.3 s) later and `lane_change_s` after the landing. A neighbour must let the car hop out before the rival: clear, clear behind what is in it, or with a cone it can still jump. From the landing on, that hop (`hop exit` / `hop jump`, needs `--cornered-exit`) is tried at every look, before the rival is close enough for the other rules; in the first batch (4 Dec 2026, 231154Z–233307Z) those left it too late and jumped the rival head-on, 2–5 hits a run. It follows the air key by `sequence_gap_s`, not the key cooldown. This targets the rival pairs from the ferry on (about 5 a run in 225109Z, 225331Z and 224626Z). The second rival of each pair comes about 1.1 s after the first, with a cone level with it in both other lanes, and its trail used to lie empty while the car jumped the cone beside it. Now the car drafts that trail where it is one lane away, then jumps the neighbour's cone beside the rival, which can air vault it. Off by default; the `model` suffix is `+air-trail`.
 - `--no-vault` (`evaluate.py` with `--policy heuristic`): disables general advisor vaults (`AdvisorParams(vault=False)`); jumps timed for a rival car passing beside the car (`--side-vault-s`) still go ahead, as does the independently enabled `--strip-vault` experiment. In 100 runs on 5 Dec 2026, 20 of the 46 hits came within 1.5 s of an advisor vault ("vault N on jump"), most of them at about 88 s just after the ferry. Off by default; the `model` suffix is `+no-vault`.
-- `--strip-vault` (`evaluate.py` with `--policy heuristic`, experiment): after the HUD confirms a strip pickup, attempt a jump and a quick adjacent-lane-and-return sequence over a measured rival, subject to strip and landing safety checks. It is independent of `--no-vault` and logged as `strip vault N`; an attempt does not confirm a vault bonus. Keys are requested with a 100 ms minimum gap, but the observation loop and browser can make the actual interval longer. Off by default; the model suffix is `+strip-vault`.
+- `--strip-vault` (`evaluate.py` with `--policy heuristic`, experiment): within one second after the HUD reports a strip pickup, once the strip is clear, attempt a jump and a quick adjacent-lane-and-return sequence over a measured rival, subject to strip and landing safety checks. It is independent of `--no-vault` and logged as `strip vault N`; an attempt does not confirm a vault bonus. After the first lane key the next observation is requested early, leaving time to recheck safety and schedule the return key. Keys retain a 100 ms minimum gap, and browser overhead can make the actual interval longer. Off by default; the model suffix is `+strip-vault`.
 - `--trail-jump-exit` (`evaluate.py`, requires `--policy heuristic --air-trail --cornered-exit`): after a detected strip pickup and a jump into a neighbouring air trail, jump and steer into a clear adjacent lane before the tracked rival arrives. It requires a measured rival and no nearby strip; otherwise the existing exit rules apply. This is a jump-and-exit, not a confirmed vault. Off by default; logged as `trail rival jump` and `trail air exit`, with `+trail-jump-exit` in the model name. The existing `--stop-on-missed-strip` treats any chain reset as a missed strip, including one caused by a jump.
 - `--steady-lanes` (`evaluate.py` with `--policy heuristic`): prefer staying in the current lane and jumping cones
   or debris to early dodges or two-lane crossings when no strip needs a switch. Reuses the trail-stay planner's

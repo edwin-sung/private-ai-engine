@@ -138,6 +138,40 @@ class LiveRunGuardTests(unittest.TestCase):
                 env.reset()
         open_browser.assert_not_called()
 
+    def test_manual_run_brings_game_forward_before_starting(self):
+        env = BrowserRacingEnv(allow_live_runs=True, manual_vault=True)
+        page = env._page = mock.Mock()
+        page.evaluate.return_value = True
+        start = page.locator.return_value
+        start.is_visible.return_value = True
+        order = mock.Mock()
+        order.attach_mock(page.bring_to_front, "foreground")
+        order.attach_mock(start.click, "start")
+
+        env._start_run()
+
+        self.assertEqual([call[0] for call in order.mock_calls], ["foreground", "start"])
+
+    def test_manual_run_does_not_start_if_window_cannot_receive_focus(self):
+        env = BrowserRacingEnv(allow_live_runs=True, manual_vault=True)
+        page = env._page = mock.Mock()
+        page.evaluate.return_value = False
+
+        with self.assertRaisesRegex(PlaywrightError, "focus"):
+            env._start_run()
+
+        page.locator.assert_not_called()
+        self.assertEqual(env.live_runs_started, 0)
+
+    def test_headless_or_fully_automatic_run_does_not_request_foreground(self):
+        for options in ({}, {"manual_vault": True, "headless": True}):
+            with self.subTest(options=options):
+                env = BrowserRacingEnv(allow_live_runs=True, **options)
+                page = env._page = mock.Mock()
+                page.locator.return_value.is_visible.return_value = True
+                env._start_run()
+                page.bring_to_front.assert_not_called()
+
 
 class ObservationSpaceTests(unittest.TestCase):
     def test_observation_matches_the_declared_space(self):
@@ -146,6 +180,81 @@ class ObservationSpaceTests(unittest.TestCase):
         env._frames.extend([blank] * config.FRAME_STACK)
 
         self.assertTrue(env.observation_space.contains(env._observation()))
+
+
+class ManualTrailInputTests(unittest.TestCase):
+    def test_quick_vault_schedules_jump_and_arrow_gaps_separately(self):
+        env = BrowserRacingEnv(manual_vault=True, manual_trail_assist=True, quick_strip_keys=True)
+        env._page, env._context, env._cdp = mock.Mock(), mock.Mock(), mock.Mock()
+        env._player_lane.lane = 1
+        clock, keydowns = [10.0], []
+
+        def send(method, event):
+            if event["type"] == "keyDown":
+                keydowns.append((event["code"], clock[0]))
+            clock[0] += 0.001
+
+        env._cdp.send.side_effect = send
+        with mock.patch("browser_env.time.perf_counter", side_effect=lambda: clock[0]), \
+             mock.patch("browser_env.time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            env._send_fast_actions((3, 2, 1), 0.107)
+
+        self.assertEqual([key for key, _ in keydowns], ["Space", "ArrowDown", "ArrowUp"])
+        self.assertAlmostEqual(keydowns[1][1] - keydowns[0][1], 0.005)
+        self.assertAlmostEqual(keydowns[2][1] - keydowns[1][1], 0.107)
+
+    def test_manual_keys_update_lane_without_replaying_automated_events(self):
+        env = BrowserRacingEnv(manual_vault=True, manual_trail_assist=True)
+        env._player_lane.lane = 1
+        env._page = mock.Mock()
+        env._page.evaluate.return_value = {
+            "now": 2000, "cursor": 4,
+            "events": [
+                {"key": "ArrowUp", "type": "keydown", "repeat": False, "automation": True, "t_ms": 1900},
+                {"key": "ArrowDown", "type": "keydown", "repeat": False, "automation": False, "t_ms": 1950},
+                {"key": "ArrowDown", "type": "keydown", "repeat": True, "automation": False, "t_ms": 1960},
+                {"key": "Space", "type": "keydown", "repeat": False, "automation": False, "t_ms": 1970},
+            ],
+        }
+
+        env._poll_manual_inputs()
+
+        self.assertEqual(env._player_lane.lane, 2)
+        self.assertEqual(env.take_manual_actions(), (2, 3))
+        self.assertEqual(env.take_manual_actions(), ())
+
+    def test_missing_manual_observer_is_an_error(self):
+        env = BrowserRacingEnv(manual_vault=True, manual_trail_assist=True)
+        env._page = mock.Mock()
+        env._page.evaluate.return_value = None
+
+        with self.assertRaisesRegex(PlaywrightError, "Manual control observer"):
+            env._poll_manual_inputs()
+
+    def test_fast_crossing_confirms_the_observed_lane_not_the_assumed_lane(self):
+        env = BrowserRacingEnv(manual_vault=True, manual_trail_assist=True, quick_strip_keys=True)
+        env._player_lane.lane = 2
+        env._fast_lane_pending = True
+        env._fast_lane_after = 0.0
+        env._fast_lane_deadline = time.perf_counter() + 10
+        capture = (np.zeros((2, 2, 4), dtype=np.uint8), None, None)
+        seen = replace(LaneView.empty(), player_lane=1)
+        with mock.patch("browser_env.decode_lane_capture", return_value=capture), \
+             mock.patch("browser_env.build_lane_view", return_value=seen):
+            env._lane_view({"canvasHeight": 100})
+            self.assertTrue(env.fast_keys_pending)
+            result = env._lane_view({"canvasHeight": 100})
+
+        self.assertFalse(env.fast_keys_pending)
+        self.assertEqual(result.player_lane, 1)
+        self.assertEqual(env._player_lane.lane, 1)
+
+    def test_unconfirmed_fast_crossing_reports_an_error(self):
+        env = BrowserRacingEnv(manual_vault=True, manual_trail_assist=True, quick_strip_keys=True)
+        env._fast_lane_pending = True
+        env._fast_lane_deadline = time.perf_counter() - 1
+        with self.assertRaisesRegex(PlaywrightError, "Could not confirm"):
+            env._lane_view(None)
 
 
 class StepWiringTests(unittest.TestCase):
@@ -172,6 +281,15 @@ class StepWiringTests(unittest.TestCase):
         self.assertAlmostEqual(info["shaping_reward"], config.STRATEGY_WEIGHTS["blocked_lane_change"])
         self.assertTrue(BrowserRacingEnv().observation_space.contains(observation))
         self.assertIsInstance(reward, float)
+
+    def test_planned_fast_observation_does_not_wait_a_full_step(self):
+        env = self.env()
+        env.step_interval_s = 0.1
+        with mock.patch("browser_env.time.perf_counter", return_value=100.0), mock.patch.object(
+            env, "_pause_until"
+        ) as pause:
+            env.step(1, observation_delay_s=0.04)
+        pause.assert_called_once_with(100.04)
 
     def test_shaping_can_be_disabled(self):
         _, _, _, _, info = self.env(strategy_shaping=False).step(1)

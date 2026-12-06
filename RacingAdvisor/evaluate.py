@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import random
 import sys
 import time
 from dataclasses import asdict, replace
@@ -256,6 +257,23 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--manual-trail-assist",
+        action="store_true",
+        help="After a completed strip, let the player enter an adjacent double trail and steer out after the advisor jumps near the front car. Requires --manual-vault and a visible heuristic run.",
+    )
+    parser.add_argument(
+        "--quick-strip-keys",
+        action="store_true",
+        help="Experiment after the first downhill: target 5 ms from a post-strip jump to the first vault arrow and a random 102-112 ms between vault arrows, plus faster two-lane trail-to-strip crossings. Requires --manual-trail-assist and --telemetry.",
+    )
+    parser.add_argument(
+        "--quick-cross-gap-ms",
+        type=float,
+        default=None,
+        metavar="MILLISECONDS",
+        help="Fixed target gap for two-lane trail-to-strip keys (5 to 350 ms). By default a random 101-112 ms target is chosen per run. Requires --quick-strip-keys.",
+    )
+    parser.add_argument(
         "--ahead-cone-cost",
         type=float,
         default=None,
@@ -488,6 +506,15 @@ def with_lane_options(
     return bound_advisor_params(replace(params, **updates)) if updates else params
 
 
+def with_quick_cross_gap(params: AdvisorParams, requested_ms: float | None) -> AdvisorParams:
+    gap_ms = random.randint(101, 112) if requested_ms is None else requested_ms
+    return replace(params, quick_cross_gap_s=gap_ms / 1000.0)
+
+
+def with_quick_vault_gap(params: AdvisorParams) -> AdvisorParams:
+    return replace(params, quick_vault_gap_s=random.randint(102, 112) / 1000.0)
+
+
 def with_escape_options(
     params: AdvisorParams, strip_jump_commit_s: float | None, cornered_exit: bool = False, trail_stay_jump: bool = False
 ) -> AdvisorParams:
@@ -512,6 +539,17 @@ def main() -> int:
         return 2
     if args.manual_start and (args.policy != "heuristic" or args.headless):
         print("--manual-start needs a visible browser and --policy heuristic.", file=sys.stderr)
+        return 2
+    if args.manual_trail_assist and (args.policy != "heuristic" or args.headless or not args.manual_vault):
+        print("--manual-trail-assist requires --manual-vault, --policy heuristic and a visible browser.", file=sys.stderr)
+        return 2
+    if args.quick_strip_keys and (not args.manual_trail_assist or not args.telemetry):
+        print("--quick-strip-keys requires --manual-trail-assist and --telemetry.", file=sys.stderr)
+        return 2
+    if args.quick_cross_gap_ms is not None and (
+        not args.quick_strip_keys or not 5 <= args.quick_cross_gap_ms <= config.ACTION_COOLDOWN_MS
+    ):
+        print("--quick-cross-gap-ms requires --quick-strip-keys and a value between 5 and 350.", file=sys.stderr)
         return 2
     if args.hard_stop_s < 0:
         print("--hard-stop-s must be zero (off) or greater.", file=sys.stderr)
@@ -613,6 +651,10 @@ def main() -> int:
         params = replace(params, vault=False)
     if args.strip_vault:
         params = replace(params, strip_vault=True)
+    if args.manual_trail_assist:
+        params = replace(params, manual_trail_assist=True)
+    if args.quick_strip_keys:
+        params = replace(params, quick_strip_keys=True)
     advisor = StrategyAdvisor(params)
     policy_name = str(args.model) if model is not None else "heuristic"
     # Tells these runs apart in the logs.
@@ -635,6 +677,11 @@ def main() -> int:
         policy_name += f"+trail-join{params.trail_join_hold_s:g}"
     if params.manual_vault:
         policy_name += "+manual-vault"
+    if params.manual_trail_assist:
+        policy_name += "+manual-trail-assist"
+    if params.quick_strip_keys:
+        gap_label = "101-112ms" if args.quick_cross_gap_ms is None else f"{args.quick_cross_gap_ms:g}ms"
+        policy_name += f"+quick-strip-keys+vault-gap102-112ms+cross-gap{gap_label}"
     if args.manual_start:
         policy_name += "+manual-start"
     if params.ahead_cone_cost is not None:
@@ -674,6 +721,8 @@ def main() -> int:
         hard_stop_s=args.hard_stop_s,
         stop_before_standstill_s=args.stop_before_standstill_s,
         manual_vault=args.manual_vault,
+        manual_trail_assist=args.manual_trail_assist,
+        quick_strip_keys=args.quick_strip_keys,
         manual_start=args.manual_start,
         restart_in_page=args.restart_in_page,
     )
@@ -686,11 +735,21 @@ def main() -> int:
         )
     if args.manual_vault:
         print(
-            "Manual vault: the advisor sends no vault keys of its own; send them by hand while the car is in the air. "
-            "Where the car lands is read off the camera."
+            "Manual vault: send vault lane keys by hand while the car is in the air"
+            + (", except for the enabled quick post-strip vault experiment. " if args.quick_strip_keys else ". ")
+            + "Where the car lands is read off the camera."
         )
     if args.manual_start:
         print("Manual opening: drive yourself; press H after your third vault and landing to hand over.")
+    if args.manual_trail_assist:
+        print("Manual double trail: enter the adjacent trail after the strip; steer out when the advisor jumps.", flush=True)
+    if args.quick_strip_keys:
+        gap_label = "random 101-112 ms" if args.quick_cross_gap_ms is None else f"{args.quick_cross_gap_ms:g} ms"
+        print(
+            f"Quick keys: targeting 5 ms from jump to first arrow, random 102-112 ms between vault arrows, "
+            f"and {gap_label} crossing gaps "
+            "after the first downhill; actual timing is recorded.", flush=True,
+        )
     best_time: float | None = None
     consecutive_errors = 0
     try:
@@ -705,24 +764,46 @@ def main() -> int:
                     break
                 # reset() has restarted the game (or closed the browser if it could not): try the next run.
                 continue
+            if args.quick_strip_keys:
+                advisor.params = with_quick_vault_gap(with_quick_cross_gap(advisor.params, args.quick_cross_gap_ms))
+                gap_ms = advisor.params.quick_cross_gap_s * 1000
+                vault_ms = advisor.params.quick_vault_gap_s * 1000
+                print(f"Run {run}: crossing target {gap_ms:g} ms; vault arrow target {vault_ms:g} ms", flush=True)
+                if env.recorder is not None:
+                    env.recorder.event(f"quick crossing target {gap_ms:g} ms")
+                    env.recorder.event(f"quick vault arrow target {vault_ms:g} ms")
             advisor.reset()
             metrics = DrivingMetrics()
             total_reward = 0.0
             done = False
             while not done:
                 previous_view, previous_state = env.last_lane_view, env.hud_state
+                observation_delay_s = None
+                fast_actions = ()
+                fast_gap_s = 0.005
                 if args.manual_start and not env.handover_ready():
+                    action, press_delay_s, key_gap_s = 0, 0.0, None
+                elif args.quick_strip_keys and env.fast_keys_pending:
                     action, press_delay_s, key_gap_s = 0, 0.0, None
                 elif model is not None:
                     action, _ = model.predict(obs, deterministic=not args.stochastic)
                     press_delay_s, key_gap_s = 0.0, None
                 else:
-                    action = advisor.act(previous_view, previous_state, time.perf_counter())
+                    manual_actions = env.take_manual_actions() if args.manual_trail_assist else ()
+                    action = advisor.act(previous_view, previous_state, time.perf_counter(), manual_actions)
                     press_delay_s, key_gap_s = advisor.press_delay_s, advisor.key_gap_s
+                    observation_delay_s = advisor.observation_delay_s
+                    fast_actions = advisor.fast_actions
+                    fast_gap_s = advisor.fast_gap_s
                     metrics.note_advice(advisor.note)
                     if advisor.note and env.recorder is not None:
                         env.recorder.event(advisor.note)
-                obs, reward, terminated, truncated, info = env.step(int(action), press_delay_s, key_gap_s)
+                obs, reward, terminated, truncated, info = env.step(
+                    int(action), press_delay_s, key_gap_s, observation_delay_s=observation_delay_s,
+                    fast_actions=fast_actions, fast_gap_s=fast_gap_s,
+                )
+                if info.get("action_cancelled_for_manual_input"):
+                    advisor.cancel_manual_overlap()
                 metrics.update(previous_view, int(action), previous_state, env.hud_state, time.perf_counter())
                 total_reward += reward
                 done = terminated or truncated

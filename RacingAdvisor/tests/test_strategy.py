@@ -1,5 +1,6 @@
 import math
 import unittest
+from unittest import mock
 from dataclasses import replace
 
 import numpy as np
@@ -2053,7 +2054,7 @@ class VaultTests(unittest.TestCase):
         return extra
 
     def test_post_strip_vault_requires_pickup_and_a_safe_measured_adjacent_rival(self):
-        def drive(enabled, pickup=True, blocked=False, strip=False, side=0):
+        def drive(enabled, pickup=True, blocked=False, strip=False, side=0, pickup_at=1.0):
             advisor = StrategyAdvisor(AdvisorParams(strip_vault=enabled, vault=False, ground_long_px=34))
             player, keys = 1, []
             for tick in range(16):
@@ -2066,11 +2067,11 @@ class VaultTests(unittest.TestCase):
                     lanes[1] = lane(obstacle=(1, 0, 0), gap=80, length=28)
                 if strip:
                     lanes[1] = replace(lanes[1], strip_here=1.0)
-                state = self.hud(chain=int(pickup and now >= 1.0))
+                state = self.hud(chain=int(pickup and now >= pickup_at))
                 action = advisor.act(view(lanes, player=player, scroll=GAME_SCROLL), state, now)
                 if action != STAY:
                     sent = send_time(advisor, [(key[0], key[1]) for key in keys], now)
-                    keys.append((action, sent, advisor.note, advisor.key_gap_s))
+                    keys.append((action, sent, advisor.note, advisor.key_gap_s, advisor.observation_delay_s))
                     player += {MOVE_UP: -1, MOVE_DOWN: 1}.get(action, 0)
             return keys
 
@@ -2080,9 +2081,14 @@ class VaultTests(unittest.TestCase):
                 self.assertEqual([key[0] for key in keys[:3]], [JUMP, *moves])
                 self.assertEqual(keys[0][2], f"strip vault {side}")
                 self.assertEqual(keys[2][3], config.MIN_KEY_GAP_MS / 1000.0)
+                self.assertEqual(keys[1][4], 0.04)
+                self.assertIsNone(keys[2][4])
                 self.assertLessEqual(keys[2][1] - keys[1][1], 0.125 + 1e-9)
         for keys in (drive(False), drive(True, pickup=False), drive(True, blocked=True), drive(True, strip=True)):
-            self.assertFalse(any(note and note.startswith("strip vault") for _, _, note, _ in keys))
+            self.assertFalse(any(note and note.startswith("strip vault") for _, _, note, _, _ in keys))
+
+        keys = drive(True, pickup_at=0.5)
+        self.assertTrue(any(note and note.startswith("strip vault") for _, _, note, _, _ in keys))
 
         advisor = StrategyAdvisor(AdvisorParams(strip_vault=True, vault=False))
         advisor.act(view([CLEAR] * 3, player=1, scroll=GAME_SCROLL), self.hud(chain=0), 0.875)
@@ -2553,6 +2559,114 @@ class VaultTests(unittest.TestCase):
         self.assertTrue(keys[2][3].startswith("trail rival jump"))
         self.assertEqual(keys[3][3], "trail air exit 1")
         self.assertLess(keys[3][2] + params.input_latency_s + params.leave_lane_s, 3.3)
+
+    def test_manual_double_trail_waits_then_jumps_without_steering_for_the_player(self):
+        advisor = StrategyAdvisor(AdvisorParams(
+            manual_trail_assist=True, manual_vault=True, vault=False, ground_long_px=34,
+        ))
+        player, keys = 1, []
+        for tick in range(24):
+            now = tick * 0.125
+            visible = tuple(
+                (gap, 28.0)
+                for arrival in (0.9, 2.1)
+                if 25 <= (gap := self.RIVAL_PX_S * (arrival - now)) <= 216
+            )
+            rival = lane(trail=1, trail_here=1)
+            if visible:
+                rival = lane(
+                    obstacle=(1, 0, 0), gap=visible[0][0], length=visible[0][1],
+                    behind=visible[1:], trail=1, trail_here=1,
+                )
+            manual = ()
+            if tick == 9:
+                player, manual = 0, (MOVE_UP,)
+            if tick == 17:
+                player, manual = 1, (MOVE_DOWN,)
+            action = advisor.act(
+                view([rival, CLEAR, CLEAR], player=player, scroll=GAME_SCROLL),
+                self.hud(chain=int(now >= 1.0), drafting=player == 0), now, manual_actions=manual,
+            )
+            if action != STAY:
+                keys.append((action, now + advisor.press_delay_s, advisor.note))
+        keys = [key for key in keys if key[1] < 2.7]
+        self.assertEqual(len(keys), 1, keys)
+        self.assertEqual(keys[0][0], JUMP)
+        self.assertGreaterEqual(keys[0][1], 2.1 - 0.3)
+        self.assertLess(keys[0][1], 2.1)
+        self.assertEqual(keys[0][2], "manual trail jump")
+
+    def test_manual_trail_does_not_override_a_strip_two_lanes_away(self):
+        params = AdvisorParams(manual_trail_assist=True, manual_vault=True, vault=False)
+        advisor = StrategyAdvisor(params)
+        advisor._last_pickup = (1, 0.9)
+        strip = lane(strip=(0, 1, 0), strip_gap=120, strip_length=80)
+        pair = lane(obstacle=(1, 0, 0), gap=60, length=28, behind=((180, 28),), trail=1)
+        road = view([pair, CLEAR, strip], player=1, scroll=GAME_SCROLL)
+        action = advisor.act(road, self.hud(chain=0), 1.0, manual_actions=())
+        self.assertIsNone(advisor._manual_trail)
+        self.assertIn(action, (STAY, MOVE_DOWN, JUMP))
+
+    def test_manual_trail_waits_when_front_rival_is_unmeasured_or_missing(self):
+        advisor = StrategyAdvisor(AdvisorParams(manual_trail_assist=True, manual_vault=True))
+        advisor._manual_trail = (1, 0, 1.0, 1.5, None)
+        road = view([lane(trail=1), CLEAR, CLEAR], player=0, scroll=GAME_SCROLL)
+
+        self.assertEqual(advisor.act(road, self.hud(drafting=True), 5.0), STAY)
+        self.assertEqual(advisor.note, "manual trail: waiting for rival")
+
+    def test_manual_trail_does_not_jump_for_the_rear_car(self):
+        advisor = StrategyAdvisor(AdvisorParams(manual_trail_assist=True, manual_vault=True))
+        advisor._manual_trail = (1, 0, 0.9, 1.5, None)
+        road = view([lane(trail=1), CLEAR, CLEAR], player=0, scroll=GAME_SCROLL)
+        with mock.patch.object(advisor.obstacles, "rivals", return_value=[(1.1, 1.4)]):
+            self.assertEqual(advisor.act(road, self.hud(drafting=True), 1.0), STAY)
+        self.assertEqual(advisor.note, "manual trail: waiting for rival")
+
+    def test_quick_trail_crossing_uses_two_keys_only_for_a_complete_reachable_strip(self):
+        advisor = StrategyAdvisor(AdvisorParams(quick_strip_keys=True, manual_vault=True, quick_vault_gap_s=0.107))
+        advisor._downhill_finished = True
+        strip = lane(strip=(0, 1, 0), strip_gap=150, strip_length=80)
+        road = view([lane(trail=1, trail_here=1), CLEAR, strip], player=0, scroll=GAME_SCROLL)
+        state = self.hud(drafting=True, distance_km=400)
+        advisor._state = state
+        advisor.obstacles.update(road, 1.0)
+        action = advisor._quick_trail_strip(road, state, 0, 1.0, 0.125)
+        self.assertEqual(action, MOVE_DOWN)
+        self.assertEqual(advisor.fast_actions, (MOVE_DOWN,))
+        lined_up = (
+            advisor.press_delay_s + advisor.params.input_latency_s + advisor.fast_gap_s
+            + advisor.params.lane_change_s + advisor._quick_cross_extra(advisor.fast_gap_s)
+        )
+        self.assertLessEqual(lined_up, 150 / GAME_SCROLL)
+        self.assertEqual(advisor.fast_gap_s, 0.1)
+
+    def test_quick_trail_crossing_does_not_choose_a_partially_reachable_strip(self):
+        advisor = StrategyAdvisor(AdvisorParams(quick_strip_keys=True, manual_vault=True))
+        advisor._downhill_finished = True
+        state = self.hud(drafting=True, distance_km=400)
+        advisor._state = state
+        too_close = lane(strip=(1, 0, 0), strip_gap=25, strip_length=80)
+        road = view([lane(trail=1, trail_here=1), CLEAR, too_close], player=0, scroll=GAME_SCROLL)
+        advisor.obstacles.update(road, 1.0)
+        self.assertIsNone(advisor._quick_trail_strip(road, state, 0, 1.0, 0.125))
+        self.assertEqual(advisor.fast_actions, ())
+
+    def test_quick_post_strip_vault_follows_existing_jump_only_after_downhill_and_pickup(self):
+        for side, expected in ((0, (MOVE_UP, MOVE_DOWN)), (2, (MOVE_DOWN, MOVE_UP))):
+            advisor = StrategyAdvisor(AdvisorParams(quick_strip_keys=True, manual_vault=True))
+            advisor._last_pickup = (1, 1.0)
+            advisor._last_jump_at = 1.1
+            road = view([CLEAR] * 3, player=1, scroll=GAME_SCROLL)
+            state = self.hud(distance_km=400)
+            with mock.patch.object(advisor.obstacles, "rivals", side_effect=lambda i: [(1.1, 1.5)] if i == side else []):
+                advisor._quick_post_strip_vault(road, state, 1, 1.1)
+                self.assertEqual(advisor.fast_actions, ())
+                advisor._downhill_finished = True
+                advisor._quick_post_strip_vault(road, state, 1, 1.1)
+                self.assertEqual(advisor.fast_actions, expected)
+                self.assertEqual(advisor.fast_gap_s, 0.107)
+                self.assertAlmostEqual(advisor._last_key_at, 1.1 + 0.005 + 0.107)
 
     def test_trail_jump_does_not_send_an_exit_into_a_newly_blocked_lane(self):
         advisor = StrategyAdvisor(AdvisorParams())

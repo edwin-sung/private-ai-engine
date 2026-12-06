@@ -113,7 +113,7 @@ DIAGNOSTICS_CLOCK_SAMPLES = 3
 CONTROL_INPUT_SCRIPT = """
 (() => {
   if (window.top !== window || location.hostname !== %s || window.__racingInputEvidence) return;
-  const evidence = { events: [], dropped: 0 };
+  const evidence = { events: [], dropped: 0, automationKey: null };
   window.__racingInputEvidence = evidence;
   const controls = new Set(%s);
   const record = event => {
@@ -124,7 +124,8 @@ CONTROL_INPUT_SCRIPT = """
       return;
     }
     evidence.events.push({
-      t_ms: performance.now(), key: event.code, type: event.type, repeat: event.repeat
+      t_ms: performance.now(), key: event.code, type: event.type, repeat: event.repeat,
+      automation: evidence.automationKey === event.code || evidence.automationBurst === true
     });
   };
   window.addEventListener('keydown', record, { capture: true, passive: true });
@@ -136,6 +137,53 @@ CONTROL_INPUT_DUMP_SCRIPT = """
   now: performance.now(),
   events: window.__racingInputEvidence.events,
   dropped: window.__racingInputEvidence.dropped,
+}
+"""
+CONTROL_INPUT_POLL_SCRIPT = """
+cursor => {
+  const evidence = window.__racingInputEvidence;
+  if (!evidence || evidence.dropped || cursor > evidence.events.length)
+    throw new Error('Manual control observer unavailable or lost events');
+  return { now: performance.now(), events: evidence.events.slice(cursor), cursor: evidence.events.length };
+}
+"""
+CONTROL_INPUT_AUTOMATION_SCRIPT = """
+key => {
+  const evidence = window.__racingInputEvidence;
+  if (!evidence) throw new Error('Manual control observer unavailable');
+  if (key === null && evidence.automationKey !== null) {
+    const events = evidence.events.slice(evidence.automationStart);
+    const expected = evidence.automationKey;
+    evidence.automationKey = null;
+    if (events.length !== 2 || events[0].key !== expected || events[1].key !== expected ||
+        events[0].type !== 'keydown' || events[0].repeat || events[1].type !== 'keyup')
+      throw new Error('Ambiguous overlapping manual and automated control input');
+    return;
+  }
+  evidence.automationStart = evidence.events.length;
+  evidence.automationKey = key;
+}
+"""
+CONTROL_INPUT_BURST_START_SCRIPT = """
+() => {
+  const evidence = window.__racingInputEvidence;
+  if (!evidence || evidence.automationKey !== null || evidence.automationBurst)
+    throw new Error('Manual control observer unavailable for fast keys');
+  evidence.automationStart = evidence.events.length;
+  evidence.automationBurst = true;
+}
+"""
+CONTROL_INPUT_BURST_END_SCRIPT = """
+keys => {
+  const evidence = window.__racingInputEvidence;
+  if (!evidence || !evidence.automationBurst)
+    throw new Error('Manual control observer unavailable for fast keys');
+  evidence.automationBurst = false;
+  const events = evidence.events.slice(evidence.automationStart);
+  if (events.length !== keys.length * 2 || events.some((event, index) =>
+    event.key !== keys[Math.floor(index / 2)] ||
+    event.type !== (index % 2 ? 'keyup' : 'keydown') || event.repeat))
+    throw new Error('Ambiguous overlapping manual and automated fast keys');
 }
 """
 HANDOVER_SCRIPT = """
@@ -357,6 +405,8 @@ class BrowserRacingEnv(gym.Env):
         hard_stop_s: float | None = config.HARD_STOP_RUN_TIME_S,
         stop_before_standstill_s: float | None = None,
         manual_vault: bool = False,
+        manual_trail_assist: bool = False,
+        quick_strip_keys: bool = False,
         manual_start: bool = False,
         restart_in_page: bool = False,
     ) -> None:
@@ -388,6 +438,15 @@ class BrowserRacingEnv(gym.Env):
         self.stop_before_standstill_s = stop_before_standstill_s or None
         # A player sends a vault's lane keys in the air by hand: read where the car landed off the camera.
         self.manual_vault = manual_vault
+        self.manual_trail_assist = manual_trail_assist
+        self.quick_strip_keys = quick_strip_keys
+        self._input_cursor = 0
+        self._manual_actions: list[int] = []
+        self._fast_lane_pending = False
+        self._fast_lane_after = 0.0
+        self._fast_lane_deadline = 0.0
+        self._fast_lane_candidate: int | None = None
+        self._fast_lane_count = 0
         self.manual_start = manual_start
         self.manual_opening = manual_start
         # Pause a cut-off run with the game's own "Restart run" and confirm it for the next run, in the same window.
@@ -426,6 +485,7 @@ class BrowserRacingEnv(gym.Env):
         self._playwright = None
         self._context = None
         self._page = None
+        self._cdp = None
         self._frames: deque[np.ndarray] = deque(maxlen=config.FRAME_STACK)
         self._state: HudState | None = None
         self._steps = 0
@@ -459,7 +519,7 @@ class BrowserRacingEnv(gym.Env):
             self._context.route("**/api/runs/start**", self._guard_run_start)
             if self.page_diagnostics:
                 self._page.add_init_script(page_diagnostics_script(config.GAME_HOST))
-            if self.manual_vault and self.recorder is not None:
+            if self.manual_trail_assist or (self.manual_vault and self.recorder is not None):
                 self._page.add_init_script(control_input_script(config.GAME_HOST))
             if self.manual_start:
                 self._page.add_init_script(handover_script(config.GAME_HOST))
@@ -483,6 +543,8 @@ class BrowserRacingEnv(gym.Env):
             self._page.locator(config.CHARGE_METER_SELECTOR).wait_for(
                 state="visible", timeout=config.PAGE_LOAD_TIMEOUT_MS
             )
+            if self.quick_strip_keys:
+                self._cdp = self._context.new_cdp_session(self._page)
         except AuthenticationRequiredError:
             self._close_browser()
             raise
@@ -495,6 +557,8 @@ class BrowserRacingEnv(gym.Env):
         if self._page is None:
             raise RuntimeError("Call open() or reset() before observe().")
         raw = self._page.evaluate(OBSERVE_SCRIPT, observe_args(focus_stage))
+        if self.manual_trail_assist:
+            self._poll_manual_inputs()
         if self.recorder is not None:
             if raw.get("guideClosed"):
                 self.recorder.event("guide-closed")
@@ -510,6 +574,8 @@ class BrowserRacingEnv(gym.Env):
         return state, frame_from_image(image)
 
     def _lane_view(self, raw: Mapping[str, Any] | None) -> LaneView:
+        if self._fast_lane_pending and time.perf_counter() > self._fast_lane_deadline:
+            raise PlaywrightError("Could not confirm the car's lane after fast keys.")
         capture = decode_lane_capture(raw)
         if capture is None:
             self.last_lane_capture = None
@@ -523,11 +589,111 @@ class BrowserRacingEnv(gym.Env):
         if view.geometry_ok:
             self._dividers = view.dividers
         now = time.perf_counter()
+        tracked = self._player_lane.update(view.player_lane, now)
+        if self._fast_lane_pending:
+            if now > self._fast_lane_deadline:
+                raise PlaywrightError("Could not confirm the car's lane after fast keys.")
+            if now >= self._fast_lane_after and view.player_lane is not None:
+                if view.player_lane == self._fast_lane_candidate:
+                    self._fast_lane_count += 1
+                else:
+                    self._fast_lane_candidate, self._fast_lane_count = view.player_lane, 1
+                if self._fast_lane_count >= 2:
+                    tracked = self._player_lane.lane = view.player_lane
+                    self._fast_lane_pending = False
+                    if self.recorder is not None:
+                        self.recorder.event(f"fast keys: confirmed lane {tracked}")
         return replace(
             view,
-            player_lane=self._player_lane.update(view.player_lane, now),
+            player_lane=tracked,
             scroll_px_s=self._scroll.update(view.motion_profile, now),
         )
+
+    def _poll_manual_inputs(self) -> None:
+        if self._page is None:
+            raise RuntimeError("The manual control observer has no game page.")
+        raw = self._page.evaluate(CONTROL_INPUT_POLL_SCRIPT, self._input_cursor)
+        if not isinstance(raw, dict) or not isinstance(raw.get("events"), list) or not isinstance(raw.get("cursor"), int):
+            raise PlaywrightError("Manual control observer returned invalid data.")
+        now = time.perf_counter()
+        self._input_cursor = raw["cursor"]
+        keys = {key: action for action, key in config.KEY_BINDINGS.items()}
+        for event in raw["events"]:
+            if event["automation"] or event["type"] != "keydown" or event["repeat"]:
+                continue
+            action = keys[event["key"]]
+            when = now - max(0.0, (raw["now"] - event["t_ms"]) / 1000.0)
+            self._player_lane.press(action, when, self._landing_after_s())
+            if self._fast_lane_pending:
+                settle = self._landing_after_s() if action == 3 else self._player_lane.settle_s
+                self._fast_lane_after = max(self._fast_lane_after, when + settle)
+                self._fast_lane_deadline = max(self._fast_lane_deadline, self._fast_lane_after + 2.0)
+                self._fast_lane_count = 0
+            self._last_action_at = max(self._last_action_at or when, when)
+            self._manual_actions.append(action)
+        if self._manual_actions:
+            self.last_lane_view = replace(self.last_lane_view, player_lane=self._player_lane.lane)
+
+    def take_manual_actions(self) -> tuple[int, ...]:
+        actions = tuple(self._manual_actions)
+        self._manual_actions.clear()
+        return actions
+
+    @property
+    def fast_keys_pending(self) -> bool:
+        return self._fast_lane_pending
+
+    def _send_fast_actions(self, actions: Sequence[int], gap_s: float = 0.005) -> None:
+        if self._page is None or self._context is None:
+            raise RuntimeError("The fast-key experiment requires an open browser.")
+        if len(actions) not in (2, 3) or any(action not in config.KEY_BINDINGS for action in actions):
+            raise ValueError("Invalid fast-key sequence.")
+        if not 0.005 <= gap_s <= self.action_cooldown_s:
+            raise ValueError("Fast key gap must be between 5 ms and the normal cooldown.")
+        if self._player_lane.lane is None:
+            raise PlaywrightError("Cannot send fast keys without a known player lane.")
+        if self._cdp is None:
+            self._cdp = self._context.new_cdp_session(self._page)
+        keys = [config.KEY_BINDINGS[action] for action in actions]
+        virtual_keys = {"Space": 32, "ArrowUp": 38, "ArrowDown": 40}
+        commands: list[tuple[str, float, float]] = []
+        recorder = self.recorder
+        offset = (recorder.elapsed() - time.perf_counter()) if recorder is not None else 0.0
+        self._page.evaluate(CONTROL_INPUT_BURST_START_SCRIPT)
+        try:
+            deadline = time.perf_counter()
+            for action, code in zip(actions, keys):
+                remaining = deadline - time.perf_counter()
+                if remaining > 0:
+                    time.sleep(remaining)
+                started = time.perf_counter()
+                event = {
+                    "key": " " if code == "Space" else code, "code": code,
+                    "windowsVirtualKeyCode": virtual_keys[code],
+                }
+                self._cdp.send("Input.dispatchKeyEvent", {"type": "keyDown", **event})
+                try:
+                    self._cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", **event})
+                finally:
+                    completed = time.perf_counter()
+                    commands.append((code, started, completed))
+                self._player_lane.press(action, started, self._landing_after_s())
+                deadline = started + (0.005 if action == 3 and len(actions) == 3 else gap_s)
+        finally:
+            self._page.evaluate(CONTROL_INPUT_BURST_END_SCRIPT, keys)
+            if recorder is not None:
+                for code, started, completed in commands:
+                    recorder.input_command(code, started + offset, completed + offset)
+                recorder.event("fast keys " + " ".join(keys))
+        self._last_action_at = commands[-1][1]
+        self._fast_lane_pending = True
+        self._fast_lane_after = max(
+            commands[-1][1] + self._player_lane.settle_s,
+            commands[0][1] + self._landing_after_s() if actions[0] == 3 else 0.0,
+        )
+        self._fast_lane_deadline = self._fast_lane_after + 2.0
+        self._fast_lane_candidate = None
+        self._fast_lane_count = 0
 
     def reset(
         self, *, seed: int | None = None, options: dict[str, Any] | None = None
@@ -539,6 +705,9 @@ class BrowserRacingEnv(gym.Env):
         try:
             if self._page_used:
                 self._page.evaluate(PAGE_EVIDENCE_RESET_SCRIPT)
+            self._input_cursor = 0
+            self._manual_actions.clear()
+            self._fast_lane_pending = False
             self._page_used = True
             if self.manual_start:
                 self._page.evaluate(HANDOVER_RESET_SCRIPT)
@@ -583,11 +752,13 @@ class BrowserRacingEnv(gym.Env):
         return self._observation(), self._info(None)
 
     def step(
-        self, action: int, press_delay_s: float = 0.0, min_gap_s: float | None = None
+        self, action: int, press_delay_s: float = 0.0, min_gap_s: float | None = None,
+        observation_delay_s: float | None = None, fast_actions: Sequence[int] = (), fast_gap_s: float = 0.005,
     ) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, Any]]:
         """Press the action's key (held back `press_delay_s` after the step starts, to time it within the step).
 
         `min_gap_s` shortens the gap kept after the previous key, for a planned key sequence.
+        `observation_delay_s` can request an earlier observation without changing the key cooldown.
         """
         if self._page is None or self._state is None:
             raise RuntimeError("Call reset() before step().")
@@ -596,10 +767,15 @@ class BrowserRacingEnv(gym.Env):
             raise ValueError(f"Invalid action: {action}")
         if self.manual_opening and action != 0:
             raise ValueError("Driving actions are disabled during the manual opening.")
+        if observation_delay_s is not None and not observation_delay_s >= 0:
+            raise ValueError("observation_delay_s must be non-negative.")
+        if fast_actions and (not self.manual_trail_assist or action == 0):
+            raise ValueError("Fast keys require manual trail assistance and an initial action.")
 
         started = time.perf_counter()
         previous_view = self.last_lane_view
         pressed = False
+        cancelled = False
         try:
             if self._unexpected_run_start:
                 raise PlaywrightError("Unexpected run-start request blocked.")
@@ -612,21 +788,34 @@ class BrowserRacingEnv(gym.Env):
                         f"AUTOMATED DEMO | WAITING {wait:.1f} S | {ACTION_LABELS[action]}"
                     )
                     self._pause_until(started + wait)
+                if self.manual_trail_assist:
+                    self._poll_manual_inputs()
+                    if self._manual_actions:
+                        action, key, cancelled = 0, None, True
+            if key:
                 if self.recorder is not None:
                     # When the key actually goes, which a delayed key no longer shows from the step times.
                     self.recorder.event(f"key {ACTION_LABELS[action]}")
-                recorder = self.recorder if self.manual_vault else None
-                before = recorder.elapsed() if recorder is not None else 0.0
-                completed = False
-                try:
-                    self._page.keyboard.press(key)
-                    completed = True
-                finally:
-                    if recorder is not None:
-                        recorder.input_command(key, before, recorder.elapsed(), completed)
+                if fast_actions:
+                    self._send_fast_actions((action, *fast_actions), fast_gap_s)
+                else:
+                    recorder = self.recorder if self.manual_vault else None
+                    before = recorder.elapsed() if recorder is not None else 0.0
+                    completed = False
+                    try:
+                        if self.manual_trail_assist:
+                            self._page.evaluate(CONTROL_INPUT_AUTOMATION_SCRIPT, key)
+                        self._page.keyboard.press(key)
+                        completed = True
+                    finally:
+                        if self.manual_trail_assist:
+                            self._page.evaluate(CONTROL_INPUT_AUTOMATION_SCRIPT, None)
+                        if recorder is not None:
+                            recorder.input_command(key, before, recorder.elapsed(), completed)
                 pressed = True
-                self._last_action_at = time.perf_counter()
-                self._player_lane.press(action, self._last_action_at, self._landing_after_s())
+                if not fast_actions:
+                    self._last_action_at = time.perf_counter()
+                    self._player_lane.press(action, self._last_action_at, self._landing_after_s())
                 self._show_demo_status(
                     f"AUTOMATED DEMO | {ACTION_LABELS[action]} | "
                     f"{gap:.2f} S MIN GAP"
@@ -636,7 +825,8 @@ class BrowserRacingEnv(gym.Env):
                     "MANUAL OPENING | PRESS H AFTER THIRD VAULT AND LANDING" if self.manual_opening
                     else f"AUTOMATED DEMO | {ACTION_LABELS[action]}"
                 )
-            self._pause_until(started + self.step_interval_s)
+            interval = self.step_interval_s if observation_delay_s is None else min(self.step_interval_s, observation_delay_s)
+            self._pause_until(started + interval)
             state, frame = self.observe(focus_stage=True)
             if self._unexpected_run_start:
                 raise PlaywrightError("Unexpected run-start request blocked.")
@@ -681,6 +871,7 @@ class BrowserRacingEnv(gym.Env):
             self._abandon_run()
         truncated = not terminated and (stopped or restart is not None or self._steps >= self.max_episode_steps)
         info = self._info(restart or ("stopped" if stopped else outcome))
+        info["action_cancelled_for_manual_input"] = cancelled
         info["shaping_reward"] = shaping
         info["stopped_before_end"] = stopped
         info["setback"] = setback or ("strip-warning" if warning else None)
@@ -982,6 +1173,10 @@ class BrowserRacingEnv(gym.Env):
 
     def _start_run(self) -> None:
         page = self._page
+        if (self.manual_vault or self.manual_start) and not self.headless:
+            page.bring_to_front()
+            if not page.evaluate("() => document.hasFocus()"):
+                raise PlaywrightError("The game window could not receive focus; click it before starting.")
         start_button = page.locator(config.START_BUTTON_SELECTOR)
         if self.restart_in_page and not start_button.is_visible() and self._restart_in_page():
             page.wait_for_function(RUN_STARTED_SCRIPT, arg=run_started_args(), timeout=config.RACE_START_TIMEOUT_MS)
@@ -1039,4 +1234,5 @@ class BrowserRacingEnv(gym.Env):
         self._playwright = None
         self._context = None
         self._page = None
+        self._cdp = None
         self._unexpected_run_start = False

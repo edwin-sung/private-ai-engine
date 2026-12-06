@@ -18,6 +18,8 @@ from evaluate import (
     main,
     result_panel_text,
     with_jump_timing,
+    with_quick_cross_gap,
+    with_quick_vault_gap,
     with_trail_timing,
     with_vault_strips,
 )
@@ -74,6 +76,23 @@ class TrailTimingTests(unittest.TestCase):
         self.assertEqual((both.strip_value, both.trail_late_switch_s, both.trail_rival_margin_s), (4.2, -0.05, 0.05))
         self.assertEqual((late_only.trail_late_switch_s, late_only.trail_rival_margin_s), (-0.10, None))
         self.assertEqual((margin_only.trail_late_switch_s, margin_only.trail_rival_margin_s), (None, 0.15))
+
+    def test_quick_cross_gap_is_chosen_once_per_run_or_explicitly_fixed(self):
+        params = AdvisorParams(quick_strip_keys=True)
+        with mock.patch("evaluate.random.randint", side_effect=[101, 112]) as choose:
+            first = with_quick_cross_gap(params, None)
+            second = with_quick_cross_gap(first, None)
+            fixed = with_quick_cross_gap(second, 10)
+        self.assertEqual((first.quick_cross_gap_s, second.quick_cross_gap_s, fixed.quick_cross_gap_s), (0.101, 0.112, 0.01))
+        self.assertEqual(choose.call_args_list, [mock.call(101, 112), mock.call(101, 112)])
+
+    def test_quick_vault_arrow_gap_is_randomized_per_run(self):
+        params = AdvisorParams(quick_strip_keys=True)
+        with mock.patch("evaluate.random.randint", side_effect=[102, 112]) as choose:
+            first = with_quick_vault_gap(params)
+            second = with_quick_vault_gap(first)
+        self.assertEqual((first.quick_vault_gap_s, second.quick_vault_gap_s), (0.102, 0.112))
+        self.assertEqual(choose.call_args_list, [mock.call(102, 112), mock.call(102, 112)])
 
 
 class JumpTimingTests(unittest.TestCase):
@@ -141,6 +160,36 @@ class OptionCheckTests(unittest.TestCase):
 
         self.assertEqual(code, 2)
         self.assertIn("--page-diagnostics needs --telemetry", message)
+
+    def test_manual_trail_assist_requires_visible_manual_vault_heuristic(self):
+        for options in (
+            ("--policy", "heuristic"),
+            ("--policy", "heuristic", "--manual-vault", "--headless"),
+            ("--policy", "model", "--manual-vault"),
+        ):
+            with self.subTest(options=options):
+                code, message = self.refused("--allow-live-runs", "--manual-trail-assist", *options)
+                self.assertEqual(code, 2)
+                self.assertIn("--manual-trail-assist requires", message)
+
+    def test_quick_strip_keys_require_manual_assist_and_telemetry(self):
+        code, message = self.refused(
+            "--allow-live-runs", "--policy", "heuristic", "--manual-vault",
+            "--manual-trail-assist", "--quick-strip-keys",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--quick-strip-keys requires", message)
+
+    def test_quick_cross_gap_requires_the_experiment_and_valid_bounds(self):
+        for options in (
+            ("--quick-cross-gap-ms", "10"),
+            ("--manual-vault", "--manual-trail-assist", "--telemetry", "--quick-strip-keys",
+             "--quick-cross-gap-ms", "4"),
+        ):
+            with self.subTest(options=options):
+                code, message = self.refused("--allow-live-runs", "--policy", "heuristic", *options)
+                self.assertEqual(code, 2)
+                self.assertIn("--quick-cross-gap-ms requires", message)
 
     def test_refuses_opening_vaults_without_side_vaults_to_time_them(self):
         code, message = self.refused("--policy", "heuristic", "--allow-live-runs", "--opening-vault-s", "14")
