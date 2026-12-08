@@ -242,7 +242,8 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Heuristic only: join a rival's trail in a neighbouring lane as soon as this long after the last lane "
             "change (0.3 to min_hold_s, 1.5), even back the way the car came, instead of after 1.5 s and 2.0 s for a "
-            "reversal (try 0.6)."
+            "reversal (try 0.6). After a --steady-lanes fallback move to the middle, a safe trail can be joined "
+            "without the optional hold."
         ),
     )
     parser.add_argument(
@@ -259,7 +260,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--manual-trail-assist",
         action="store_true",
-        help="After a completed strip, let the player enter an adjacent double trail and steer out after the advisor jumps near the front car. Requires --manual-vault and a visible heuristic run.",
+        help="Hold the first strip and jump its own-lane obstacle; the player handles vaulting, trail lane changes and the return jump. After the grounded return, focus on the next strip. Requires --manual-vault and a visible heuristic run; --unattended-vault disables this handover.",
     )
     parser.add_argument(
         "--quick-strip-keys",
@@ -422,7 +423,8 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Heuristic only: prefer safe jumps in the current lane to early obstacle dodges, suppress moves for "
             "cone counts or unseen predicted strips alone, and when no visible strip or trail plan takes priority, "
-            "move one safe lane toward the middle. Use normal trail-join holds even with --trail-join-hold-s."
+            "move one safe lane toward the middle. After that move, a safe trail can be joined at the next key "
+            "opportunity; other trail joins use normal holds unless --quick-trail-crossing is enabled."
         ),
     )
     parser.add_argument(
@@ -846,7 +848,11 @@ def main() -> int:
     if args.manual_start:
         print("Manual opening: drive yourself; press H after your third vault and landing to hand over.")
     if args.manual_trail_assist and not args.unattended_vault:
-        print("Manual double trail: enter the adjacent trail after the strip; steer out when the advisor jumps.", flush=True)
+        print(
+            "Manual double trail: the advisor jumps the obstacle after the first strip; "
+            "you handle vaulting, lane changes and the return jump. The advisor resumes after you land.",
+            flush=True,
+        )
     if args.unattended_vault:
         print("Unattended vault: manual double-trail waiting is disabled; input tracking remains active.", flush=True)
     if args.auto_double_trail:

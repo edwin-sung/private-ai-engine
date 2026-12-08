@@ -101,11 +101,17 @@ the adjacent captures, HUD outcomes, strip completion and surrounding automated 
 context-specific correction. Do not copy failed or ambiguous interventions or relax strip priority.
 Older telemetry without `inputs` cannot reliably reconstruct physical key timing.
 
-With `--manual-vault --manual-trail-assist`, the player enters an adjacent double-car trail after completing a strip.
-When the advisor recognizes the pair, it waits without steering or jumping while the player drafts between the cars,
-then jumps near the measured front car. The player supplies the exit lane key. The advisor does not enter or leave
-the trail for the player, and holds while a front-car measurement is unavailable. A strip two lanes from the trail
-takes priority. Pair detection and timing depend on visible camera observations and are not guaranteed.
+With `--manual-vault --manual-trail-assist`, the advisor holds the first strip's lane beside a recognized
+double-car trail, then jumps a short obstacle in that same lane after the strip clears. This first jump is timed
+for the obstacle, not the adjacent cars; if no suitable obstacle is detected, it does not jump just for a car.
+The player handles vaulting and all lane changes, enters the trail, drafts between the cars, and supplies the
+return jump to the original lane. After the first jump, the advisor sends no competing jump or lane keys during
+the maneuver, even if a rival measurement disappears or another strip becomes visible.
+After the player returns and lands, the advisor resumes strip and obstacle planning, avoiding optional trail
+detours, centering and vault arrows until the following strip pickup. If the player never enters, the wait
+expires after the tracked pair passes. Pair detection depends on visible camera observations and is not guaranteed.
+Omit `--unattended-vault` and `--auto-double-trail` for this manual mode: unattended mode disables the handover,
+and automatic double-trail control remains a separate experiment.
 The option requires a visible heuristic run. It reads trusted gameplay key events during the run to synchronize the
 lane tracker; a missing observer, dropped events or ambiguous overlap with an automated key ends the run with an error.
 For visible manual-vault or manual-start runs, the harness brings the game page forward before each start or restart
@@ -133,13 +139,14 @@ retaining the preference for jumping obstacles, except after an automatic fallba
 
 With `--early-post-strip-jump`, a jump for a short obstacle after a strip targets 5 ms after estimated full-strip
 clearance, including the existing clearance buffer. It waits longer if needed to avoid landing on the obstacle or
-until the jump re-arms, and still refuses to jump before an unfinished strip. The manual double-trail wait gives
-way to such a jump when an obstacle is close. In manual-vault mode, the same option also jumps after a measured
+until the jump re-arms, and still refuses to jump before an unfinished strip. For a recognized manual double-car
+maneuver, this timing applies to the first own-lane obstacle jump, while the player handles the return jump.
+Outside that maneuver, in manual-vault mode, the same option also jumps after a measured
 strip when a tracked long obstacle (a likely rival) is nearby in an adjacent lane, even without a cone ahead.
 It targets 5 ms after buffered clearance, but skips the jump if the key cannot reach the game within 150 ms of
 clearance, the strip end is unknown, or the own-lane landing and upcoming-strip checks reject it. With manual
-trail assistance it yields control to the player during that jump; no vault arrow is sent. It does not interrupt
-an already-entered manual double trail. Actual timing and rival identification depend on vision and scheduling
+trail assistance it yields control to the player during that single-rival jump; no vault arrow is sent. It does not interrupt
+a recognized manual double trail or the subsequent-strip focus. Actual timing and rival identification depend on vision and scheduling
 and are not guaranteed.
 
 Add `--single-strip-vault` to try an automatic arrow toward a measured adjacent rival 50 ms after an existing
