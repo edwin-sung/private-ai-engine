@@ -21,6 +21,64 @@ Clicking Start sends a run-start request to the game's server (seen in telemetry
 
 Live runs also have a time limit. `evaluate.py` and `train.py` close the browser when the run's HUD timer reaches 134 s with the run still going (`--hard-stop-s`; 0 turns it off), so a run that has not finished by then never reaches the finish or a result. Runs that finish or end earlier are left to the game. The run-start request has been sent by then, as with `--stop-before-end`.
 
+## Quick start: the autoplay that goes furthest
+
+Instructions for a person or a coding agent who wants to run the best autoplay found so far. Read "Fair play and
+live runs" above first: every run is a real, server-recorded game run.
+
+**What the strategy is.** The best autoplay is the rule-based advisor (`--policy heuristic`), not the PPO model in
+`models/`. Its rules are the defaults in `strategy.py` (`AdvisorParams`), which `evaluate.py` switches into
+strips-and-trails-only mode for every heuristic run (see "Driving strategy"). No trained file or saved tuning is
+needed: do not pass `--adaptive-heuristic` or `--tuned-heuristic`, which load older tuning from
+`logs/advisor-learning.csv`.
+
+**How far it gets.** On 8–9 Dec 2026, 24 of 194 runs in this mode reached 1,479–1,480 km of the 1,480 km route
+(`logs/evaluation.csv`, `model` ending `+strips-trails-only`, with or without `+manual-vault`). Two finished, the
+best in 134.92 s. Most of the others were closed at their first hit or strip warning by the `--stop-on-*` options
+those batches used, so expect several attempts per full-distance run. A clean run is at
+about 1,470 km by 126 s and finishes at about 134.9–135.6 s. Its finish time depends mostly on how many strips the
+game spawns within reach after about 60 s, which the car cannot control.
+
+**One-time setup** (Windows PowerShell, from this `RacingAdvisor` folder; needs Python 3.10+ and Google Chrome):
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m unittest discover -s tests   # every test should pass
+.\.venv\Scripts\python.exe auth_setup.py                    # a person signs in, then closes the window
+.\.venv\Scripts\python.exe probe.py                         # read-only: checks the saved sign-in reaches the game
+```
+
+An agent must leave the sign-in step to the person: it opens a normal browser window for a Microsoft Entra
+sign-in, which the agent must not complete, automate or share (see "Manual browser sign-in"). Use
+`auth_setup.py --channel msedge` where Edge is the managed browser.
+
+**Run it** (no one at the keyboard):
+
+```powershell
+.\.venv\Scripts\python.exe evaluate.py --policy heuristic --allow-live-runs --runs 1 --early-post-strip-jump --hard-stop-s 0
+```
+
+- `--hard-stop-s 0` is required to go the full distance. The default 134 s hard stop closes the browser before the
+  line, because every finish so far took longer than 134 s.
+- `--early-post-strip-jump` jumps a short obstacle straight after a strip's end. Every run counted above used it.
+- Raise `--runs` to play several attempts in a row. Each starts in a fresh browser.
+- Optional: `--mute` (no sound) and `--telemetry` (per-run captures under `logs/telemetry/`, local only).
+- Leave out `--stop-on-hit`, `--stop-on-missed-strip`, `--stop-on-strip-warning`, `--stop-before-standstill-s` and
+  `--stop-before-end` when the aim is distance. They close the browser early, so the game never records how far
+  the run went.
+- Leave out `--leg2-vault` / `--learn-leg2-vault`. They are an experiment with no measured gain yet.
+- With a person at the keyboard doing the vaults, add `--manual-vault --manual-trail-assist` (see
+  `--manual-vault`). The person presses a lane key into a rival car's lane and back while the car is in the air
+  from one of the advisor's jumps. Click the game window's title bar first, and do not close it mid-run.
+
+**Check that it is running the right strategy.** At start-up `evaluate.py` prints a line beginning `Autoplay:
+strips and trails only.`. After each run it prints `Run N: <outcome>, distance=... km, time=... s`. Every run adds a
+row to `logs/evaluation.csv`, whose `model` column should read
+`heuristic+early-post-strip-jump+steady-lanes+no-vault+strips-trails-only`, with `+manual-vault` (and the person's
+other flags) when a player helps. Outcome `finished` is a full-distance run. `ended` means the game ended it first
+(no spare hits left, or charge gone and the car stopped), and `error` is an environment problem.
+
 ## Game observations and actions
 
 The game is a three-lane race from Milan to Cambridge (1,480 km). The objective is to reach the greatest distance; elapsed time breaks leaderboard ties. Charge drains during a run, while strips and drafting can replenish it. Hits consume spare hits, and a chain builds from consecutive strips. The visible controls are W/Up and S/Down to change lane, Space to jump, and M to mute.
@@ -45,6 +103,56 @@ The reward favors forward progress and charge gains, penalizes lost spare hits a
 Training and evaluation both use a 350 ms minimum gap between non-neutral key actions, while observations are still sampled at the configured 100 ms step interval. This prevents rapid repeated key presses and gives lane changes/jumps time to read clearly. The visible browser window shows an `AUTOMATED DEMO` status label with the current action; the RL action space and policy remain unchanged.
 
 ## Driving strategy
+
+**Autoplay plays strips and trails only (owner decision).** With `--policy heuristic`, the advisor always rides
+green strips to their end, dodges or jumps obstacles to reach the finish, and has no middle-lane preference: with
+no trail in sight it holds its lane. Until the first strip of the run is in sight it follows no trail (chasing one at
+the start left 20 of 80 runs on 8 Dec 2026 two lanes from the first strip, boxed in). After that it moves into a
+trail's lane as early as it safely can, with no lane hold, to draft it for longest; a trail two lanes away is reached
+through the middle lane when that stays clear. It skips a trail two lanes from the next strip (the soonest one in
+sight, or with none in sight, the lane where the next one most likely appears), as leaving it would need a two-lane
+move. From a trail's lane, including one the player moved into by hand, it
+leaves for a strip one lane away so as to be lined up 0.4 s before the strip (`strip_trail_exit_lead_s`), and for
+one two lanes away as soon as the move works: last-moment exits met a cone at the strip's front and lost the strip
+in 10 of those 80 runs. It jumps a cone to stay in its lane only if nothing follows there for 1.0 s after landing
+(`trail_stay_clear_s`); otherwise it changes lane early, as a jump followed at once by a lane change and second
+jump caused 24 of that day's 37 hits.
+For two rival cars in a row, this is the lane of the second car's trail too. It drafts a rival's trail until the
+last safe dodge whenever a neighbouring lane is projected clear for it; boxed in, it leaves as early as before.
+It makes no vaults, air vaults, post-strip rival jumps or double-car trail moves: the player does every vault and
+the double-car trail by hand. The one opt-in exception is `--leg2-vault` (owner decision: vault in the second leg
+only, as the ferry resets charge to about 70% at about 1,239 km whatever came before): from 1,240 km, a jump off a
+strip with a rival car passing beside the car also steers over it (`strip_vault_from_km`, the single post-strip
+vault: one arrow 50 ms after the jump, and back if the original lane is safer), never with another strip in sight.
+`--learn-leg2-vault` picks each run's arrow gap (no vault as the control, 50, 80 or 110 ms) by UCB1 from
+`logs/leg2-vault-learning.csv`, scored by the charge at 124.5 s (both strip spawn paths have the same 11
+second-leg strips by then; a stop in the second leg before it scores 0). With `--manual-vault --manual-trail-assist`, the player's keys are watched; the
+advisor drops any plan they overlap and sends nothing until the player's jump or lane change is over, with one
+exception: once the player's lane change is done and a second jump can be taken, a short obstacle coming in the
+car's lane is still jumped at the last safe moment (a vault often lands in front of a cone). While a strip is in
+sight (or being passed) in a lane other than the car's, including during the player's keys, jumps follow that
+strip's lane (owner decision: a missed strip ends the run anyway). The first obstacle after the strip in its
+lane is jumped from the strip's end, wherever the car is, and a jump for another lane is held if the car would
+still be in the air or re-arming when that jump is due. Optional
+moves then hold off the player's chosen lane for the usual 1.5 s. In this mode, no lane key is
+sent while the lane being entered has an obstacle beside the car from entering it until `lane_land_clear_s`
+(0.05 s) after the lane change; in the air, only what is still there at landing counts. A move onto a strip has
+the car out of its lane at least `strip_exit_margin_s` (0.10 s) before the next obstacle there (owner decision:
+ferry runs on 8 Dec 2026 left about 0.05 s before a cone and hit it). Such a move is replaced
+by a jump of a short obstacle in the car's own lane, or by staying put if the own lane stays clear for a lane
+change. On a strip, it starts that dodge at least 0.18 s before the last safe moment. If every neighbouring lane is
+blocked and a short cone will hit before the strip can be cleared, it jumps and gives up the strip rather than take
+the hit. A longer lane-landing margin (0.2 s) refused the move-then-jump onto the opening strip and missed it. Only
+if neither a safe move nor a jump is possible is the move still made. A cone lost from sight in a look gap of up to 0.6 s is kept as passing
+the car if its projected gap has reached the hide gap, even if last seen farther away. The vault and double-car
+options (`--strip-vault`, `--side-vault-s`, `--opening-vault-s`, `--single-strip-vault`, `--quick-strip-keys`,
+`--unattended-vault`, `--auto-double-trail`, `--auto-trail-jump-lead-s`, `--vault-key-gap-ms`, `--vault-land-far`,
+`--vault-strip-margin-s`, `--air-trail`, `--trail-jump-exit`) are refused; their code is kept but switched off
+(`AdvisorParams.strip_trail_only`). Paragraphs below describing those options are kept for the record. The
+`model` suffix is `+strips-trails-only`. `--early-post-strip-jump` is still accepted: it times the jump over a
+short obstacle in the car's own lane after a strip (5 ms after estimated full-strip clearance), but its jump
+for an adjacent rival is switched off in this mode. `--steady-lanes` and `--no-vault` are accepted but change
+nothing, as this mode always applies them.
 
 Current priority order (owner clarification, 3 Dec 2026):
 
@@ -101,7 +209,7 @@ the adjacent captures, HUD outcomes, strip completion and surrounding automated 
 context-specific correction. Do not copy failed or ambiguous interventions or relax strip priority.
 Older telemetry without `inputs` cannot reliably reconstruct physical key timing.
 
-With `--manual-vault --manual-trail-assist`, the advisor holds the first strip's lane beside a recognized
+Before autoplay became strips-and-trails only, with `--manual-vault --manual-trail-assist`, the advisor held the first strip's lane beside a recognized
 double-car trail, then jumps a short obstacle in that same lane after the strip clears. This first jump is timed
 for the obstacle, not the adjacent cars; if no suitable obstacle is detected, it does not jump just for a car.
 The player handles vaulting and all lane changes, enters the trail, drafts between the cars, and supplies the
@@ -143,6 +251,8 @@ until the jump re-arms, and still refuses to jump before an unfinished strip. Fo
 maneuver, this timing applies to the first own-lane obstacle jump, while the player handles the return jump.
 Outside that maneuver, in manual-vault mode, the same option also jumps after a measured
 strip when a tracked long obstacle (a likely rival) is nearby in an adjacent lane, even without a cone ahead.
+In strips-and-trails-only autoplay (the current default), only the own-lane obstacle timing applies; neither the
+double-car jump nor the adjacent-rival jump is made.
 It targets 5 ms after buffered clearance, but skips the jump if the key cannot reach the game within 150 ms of
 clearance, the strip end is unknown, or the own-lane landing and upcoming-strip checks reject it. With manual
 trail assistance it yields control to the player during that single-rival jump; no vault arrow is sent. It does not interrupt
@@ -207,7 +317,7 @@ How it is used:
 - **Observation:** the `lanes` features above. Pixels are classified from the visible track canvas only (strip = green hue, including its "+" icon; trail = translucent light blue; obstacle = any other solid pixel, except the small red warning marker); no hidden game state is read. Lane rows come from the white divider lines on the background canvas each frame, with the last good detection as a fallback. Obstacles under the floating text beside the car are not looked for. The player's lane is voted from the car's shadow, and `PlayerLaneTracker` follows it from the harness's own lane keys, letting vision override only when it disagrees for several looks in a row.
 - **Reward shaping (training):** small terms from `config.STRATEGY_WEIGHTS`: chain growth and drafting in a clear lane (bonus), jumps, unneeded jumps, quick reversals, steering into a blocked lane and obstacles in the lane ahead (penalties), and a bonus for leaving a blocked lane. They are small next to the progress, hit and finish rewards. Disable them with `python train.py ... --no-strategy-shaping`.
 - **Rule-based advisor:** `StrategyAdvisor` applies the rules above directly. `ObstacleTracker` follows the nearest obstacle in each lane, measures how fast it closes (rival cars close more slowly than the road scrolls) and keeps obstacles that have slipped under the floating text until they have passed, so the advisor knows when each obstacle is beside the car in every lane. The advisor also remembers when each strip reaches the car and when its end passes it, because a strip beside the car is hard to see.
-  - **Lining up for a strip:** for every strip in another lane within reach, it tries key times in 10 ms steps. The lane being left must be clear until 0.03 s after the key reaches the game, and the lane being entered must have nothing beside the car 0.15 s after it. A middle lane crossed on the way must be clear for the whole crossing; the second key goes one 0.35 s key cooldown after the first and is re-checked before it is pressed. The strip's lane must let the car ride the whole strip; a cone before the strip in that lane may be jumped if the car lands before the strip arrives. Plans with the fewest jumps win, then the soonest strip, so a strip always beats a trail. From open road the car moves at the first workable moment. From a rival car's trail it drafts until the last one, lining up 0.08 s before the strip, or up to 0.10 s after its front reaches the car when it cannot make it sooner.
+  - **Lining up for a strip:** for every strip in another lane within reach, it tries key times in 10 ms steps. The lane being left must be clear until 0.03 s after the key reaches the game, and the lane being entered must have nothing beside the car 0.15 s after it. A middle lane crossed on the way must be clear for the whole crossing; the second key goes one 0.35 s key cooldown after the first and is re-checked before it is pressed. The strip's lane must let the car ride the whole strip; a cone before the strip in that lane may be jumped if the car lands before the strip arrives. Plans with the fewest jumps win, then the soonest strip, so a strip always beats a trail. From open road the car moves at the first workable moment. From a rival car's trail it drafts until the last one, lining up 0.08 s before the strip (in strips-and-trails-only autoplay, 0.4 s, and at the first workable moment for a strip two lanes away), or up to 0.10 s after its front reaches the car when it cannot make it sooner.
   - **Riding and leaving:** normally, no key leaves a strip until 0.10 s after its end has passed the front of
     the car. A cone after the strip is then jumped as late as is safe: the key reaches the game 0.10 s before
     the cone, and never later than 0.08 s before it. If those bounds conflict, the advisor may take a safe lane
@@ -364,6 +474,7 @@ Optional run flags:
 - `--result-dwell-s SECONDS` (`evaluate.py`): when a run ends or finishes (so without `--stop-before-end`), keep the page open this long so the result panel stays visible, then print the panel's text. The default, 0, reloads for the next run straight away, which leaves the panel on screen for a moment only.
 - `--stop-before-standstill-s SECONDS` (`evaluate.py`): close the browser this long before a run whose charge is gone would coast to a stop, so the game never ends it, and start the next run in a fresh browser. Off by default; try 0.5. A run with 0 % charge slows at a steady rate (14-79 km/h per second over 41 saved coasts), and the game shows its result as the HUD speed reaches 0, so the harness measures how fast the speed fell over the last 0.5 s of the coast and closes once the speed divided by that rate is within the margin. A strip that brings charge back ends the coast, and a hit starts it afresh. Within 0.4 s of the stop the pauses read the HUD every 8 ms, as for the hard stop. A finish or result already on screen is left to the game. The run is logged as outcome `standstill-stop`, with that telemetry reason.
 - `--keep-open-on-finish` (`evaluate.py`): after a finished run, start no more runs and leave the browser open on the game's result until its window is closed by hand; the batch then ends.
+- `--leg2-vault` and `--learn-leg2-vault` (`evaluate.py`, heuristic; need `--manual-trail-assist` and `--telemetry`): second-leg-only autoplay vaults on post-strip jumps from 1,240 km, and the per-run UCB1 choice of their arrow gap, logged one row per run to `logs/leg2-vault-learning.csv` (arm, outcome, whether the run reached 1,240 km, charge at 124.5 s, vaults sent, reward).
 - `--stop-on-hit`, `--stop-on-missed-strip`, `--stop-on-strip-warning` (`evaluate.py`): close the browser at a run's first setback and go on to the next run, so a run that has gone wrong is not played on until the car slows to a stop. A hit is a spare hit used up on the HUD (outcome `hit`). A missed strip is the HUD strip chain resetting, which a deliberate jump also does (outcome `missed-strip`). A strip warning is amber text over the car, "+2% - clipped it", "MISSED STRIP / CHAIN LOST" or "AIRBORNE / CHAIN LOST", read from the pixels of the lane capture (outcome `strip-warning`); amber text within 40 steps of a hit is that hit's own label and is ignored. The run start is still sent (see "Fair play and live runs"), but the game's RUNS counter stayed at 189 through every setback stop. Over 663 saved runs the text detector recalled 100 of 100 checked warnings, and a live check closed 3 runs at a hit and 1 at a strip warning.
 - `--restart-in-page` (`evaluate.py`): keep one browser window for the whole batch. A run cut off early (any setback stop, `--stop-before-end`, the hard stop or the standstill stop) is paused with the game's own "Restart run" button under the track (`#fc-restart`) instead of closing the browser, and the next run starts from that prompt's confirm button (`#fc-restart-confirm`); a run the game ended itself is restarted with the same two clicks. With `--manual-start`, the harness holds the paused prompt ("PAUSED | PRESS H TO START THE NEXT RUN") and clicks confirm only once H is pressed (reopening the prompt if the key press closed it), because the confirm starts the next run at once: in the first 10-run batch without this hold (4 Dec 2026), all 10 runs were hit 3.5-7 s in, 8 of them before any key was pressed. If the prompt does not appear, the browser is closed or the page reloaded as before. In a live check (4 Dec 2026) the paused run sent nothing, and the confirm sent `POST /api/runs/start` and the new run began at once, with no "Start your run" prompt in between. Off by default.
 - `--ground-long-px PIXELS` (`evaluate.py` with `--policy heuristic`): when nothing clears an obstacle at least this long (30 to 60 px), stay on the ground instead of jumping as it arrives. Rival cars are 26-29 px and the ferry boat at Calais 37-38 px; jumps over the boat came down on the crate behind it, so 34 keeps the advisor off it. Off by default; the `model` suffix is `+ground-long34`.

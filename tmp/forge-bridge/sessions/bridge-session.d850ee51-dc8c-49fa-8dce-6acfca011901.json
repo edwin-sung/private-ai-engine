@@ -1,13 +1,13 @@
 {
-  "instanceId": "261567bd-4af9-49e1-8403-18ea8d8653d5",
-  "pid": 23680,
-  "port": 22519,
-  "token": "38a0ea2d40c28365bcf6390f719ab69c1e72709be3c1eb74",
-  "publishedAtUtc": "2026-12-06T05:46:04.604Z",
+  "instanceId": "d850ee51-dc8c-49fa-8dce-6acfca011901",
+  "pid": 43148,
+  "port": 39233,
+  "token": "fa559df0e215b398a702f65c2a00e69160789c90e857f8be",
+  "publishedAtUtc": "2026-12-09T02:21:44.760Z",
   "transport": "loopbackHttp",
   "extensionId": "AvevaTechnology.forge-bridge",
   "extensionVersion": "0.8.13-local.cf5036f4a5989a",
-  "startedAtUtc": "2026-12-06T05:46:02.552Z",
+  "startedAtUtc": "2026-12-09T02:21:42.888Z",
   "forgeRoots": [
     "c:\\github\\private-ai-engine"
   ],

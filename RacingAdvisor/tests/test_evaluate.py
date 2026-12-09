@@ -13,7 +13,11 @@ from playwright.sync_api import Error as PlaywrightError
 import config
 from evaluate import (
     ADAPTIVE_FIELDS,
+    LEG2_VAULT_ARMS_MS,
+    LEG2_VAULT_FROM_KM,
     append_log,
+    choose_leg2_vault_arm,
+    leg2_vault_reward,
     load_advisor_params,
     main,
     result_panel_text,
@@ -149,11 +153,43 @@ class OptionCheckTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--ground-long-px requires --policy heuristic", message)
 
-    def test_refuses_the_vault_strip_option_for_a_model(self):
-        code, message = self.refused("model.zip", "--allow-live-runs", "--vault-strip-margin-s", "0.1")
+    def test_refuses_every_vault_and_double_car_option_in_autoplay(self):
+        for flags in (
+            ("--strip-vault",), ("--side-vault-s", "0.06"), ("--single-strip-vault",), ("--auto-double-trail",),
+            ("--vault-strip-margin-s", "0.1"), ("--air-trail",), ("--quick-strip-keys",),
+        ):
+            for policy in (("--policy", "heuristic"), ("model.zip",)):
+                with self.subTest(flags=flags, policy=policy):
+                    code, message = self.refused(*policy, "--allow-live-runs", *flags)
+                    self.assertEqual(code, 2)
+                    self.assertIn(f"{flags[0]}: vaulting and the double-car trail are disabled in autoplay", message)
 
+    def test_autoplay_plays_strips_and_trails_only_without_any_vaults(self):
+        for extra in ([], ["--manual-vault", "--manual-trail-assist"]):
+            with self.subTest(extra=extra), mock.patch("evaluate.StrategyAdvisor") as advisor_class:
+                kwargs = self.env_kwargs(*extra)
+            params = advisor_class.call_args.args[0]
+            self.assertTrue(params.strip_trail_only and params.steady_lanes)
+            self.assertFalse(params.vault or params.air_vault or params.manual_trail_assist)
+            self.assertIsNone(params.strip_vault_from_km)
+            self.assertEqual(kwargs["manual_trail_assist"], bool(extra))
+
+    def test_leg2_vault_vaults_from_calais_with_fast_keys_and_needs_manual_assist_and_telemetry(self):
+        code, message = self.refused("--policy", "heuristic", "--allow-live-runs", "--leg2-vault")
         self.assertEqual(code, 2)
-        self.assertIn("--vault-strip-margin-s requires --policy heuristic", message)
+        self.assertIn("--leg2-vault requires --manual-trail-assist and --telemetry", message)
+        code, message = self.refused(
+            "--policy", "heuristic", "--allow-live-runs", "--manual-vault", "--manual-trail-assist", "--telemetry",
+            "--learn-leg2-vault",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--learn-leg2-vault requires --leg2-vault", message)
+        with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
+            kwargs = self.env_kwargs("--manual-vault", "--manual-trail-assist", "--telemetry", "--leg2-vault")
+        params = advisor_class.call_args.args[0]
+        self.assertTrue(params.strip_trail_only)
+        self.assertEqual(params.strip_vault_from_km, LEG2_VAULT_FROM_KM)
+        self.assertTrue(kwargs["quick_strip_keys"])
 
     def test_early_post_strip_jump_is_heuristic_only_and_opt_in(self):
         code, message = self.refused("model.zip", "--allow-live-runs", "--early-post-strip-jump")
@@ -180,14 +216,6 @@ class OptionCheckTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("--manual-trail-assist requires", message)
 
-    def test_quick_strip_keys_require_manual_assist_and_telemetry(self):
-        code, message = self.refused(
-            "--allow-live-runs", "--policy", "heuristic", "--manual-vault",
-            "--manual-trail-assist", "--quick-strip-keys",
-        )
-        self.assertEqual(code, 2)
-        self.assertIn("--quick-strip-keys requires", message)
-
     def test_quick_trail_crossing_requires_manual_assist_and_telemetry(self):
         code, message = self.refused(
             "--allow-live-runs", "--policy", "heuristic", "--manual-vault",
@@ -206,100 +234,16 @@ class OptionCheckTests(unittest.TestCase):
         self.assertTrue(advisor.call_args.args[0].quick_trail_crossing)
         self.assertFalse(advisor.call_args.args[0].quick_strip_keys)
 
-    def test_single_strip_vault_requires_manual_assistance_and_telemetry(self):
-        code, message = self.refused(
-            "--allow-live-runs", "--policy", "heuristic", "--manual-vault",
-            "--manual-trail-assist", "--single-strip-vault",
-        )
-        self.assertEqual(code, 2)
-        self.assertIn("--single-strip-vault requires", message)
-
-    def test_single_strip_vault_enables_fast_input_and_combines_with_trail_crossing(self):
-        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
-            kwargs = self.env_kwargs(
-                "--manual-vault", "--manual-trail-assist", "--telemetry",
-                "--quick-trail-crossing", "--single-strip-vault",
-            )
-        self.assertTrue(kwargs["quick_strip_keys"])
-        self.assertTrue(advisor.call_args.args[0].single_strip_vault)
-        self.assertTrue(advisor.call_args.args[0].quick_trail_crossing)
-        self.assertFalse(advisor.call_args.args[0].quick_strip_keys)
-
-    def test_single_strip_vault_rejects_the_two_arrow_experiment(self):
-        code, message = self.refused(
-            "--allow-live-runs", "--policy", "heuristic", "--manual-vault", "--manual-trail-assist",
-            "--telemetry", "--quick-strip-keys", "--single-strip-vault",
-        )
-        self.assertEqual(code, 2)
-        self.assertIn("--single-strip-vault cannot be combined", message)
-
-    def test_unattended_vault_keeps_input_tracking_but_does_not_wait_for_manual_trail_entry(self):
-        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
-            kwargs = self.env_kwargs(
-                "--manual-vault", "--manual-trail-assist", "--telemetry", "--single-strip-vault",
-                "--unattended-vault",
-            )
-        self.assertTrue(kwargs["manual_trail_assist"])
-        self.assertFalse(advisor.call_args.args[0].manual_trail_assist)
-        self.assertTrue(advisor.call_args.args[0].single_strip_vault)
-
-    def test_unattended_vault_requires_single_strip_vault(self):
-        code, message = self.refused("--allow-live-runs", "--policy", "heuristic", "--unattended-vault")
-        self.assertEqual(code, 2)
-        self.assertIn("--unattended-vault requires --single-strip-vault", message)
-
-    def test_auto_double_trail_requires_unattended_vault_and_sets_the_jump_lead(self):
-        code, message = self.refused("--allow-live-runs", "--policy", "heuristic", "--auto-double-trail")
-        self.assertEqual(code, 2)
-        self.assertIn("--auto-double-trail requires --unattended-vault", message)
-        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
-            self.env_kwargs(
-                "--manual-vault", "--manual-trail-assist", "--telemetry", "--single-strip-vault",
-                "--unattended-vault", "--auto-double-trail", "--auto-trail-jump-lead-s", "-0.05",
-            )
-        self.assertTrue(advisor.call_args.args[0].auto_double_trail)
-        self.assertEqual(advisor.call_args.args[0].auto_trail_jump_lead_s, -0.05)
-        code, message = self.refused(
-            "--allow-live-runs", "--policy", "heuristic", "--manual-vault", "--manual-trail-assist", "--telemetry",
-            "--single-strip-vault", "--unattended-vault", "--auto-double-trail", "--auto-trail-jump-lead-s", "-0.06",
-        )
-        self.assertEqual(code, 2)
-        self.assertIn("--auto-trail-jump-lead-s requires", message)
-
-    def test_vault_key_gap_sets_single_arrow_timing_and_rejects_invalid_requests(self):
-        with mock.patch("evaluate.StrategyAdvisor", wraps=StrategyAdvisor) as advisor:
-            self.env_kwargs(
-                "--manual-vault", "--manual-trail-assist", "--telemetry", "--single-strip-vault",
-                "--vault-key-gap-ms", "5",
-            )
-        self.assertEqual(advisor.call_args.args[0].auto_vault_gap_s, 0.005)
-        for options in (
-            ("--vault-key-gap-ms", "5"),
-            ("--single-strip-vault", "--vault-key-gap-ms", "0"),
-            ("--single-strip-vault", "--vault-key-gap-ms", "351"),
-            ("--single-strip-vault", "--vault-key-gap-ms", "nan"),
-        ):
-            with self.subTest(options=options):
-                code, message = self.refused("--allow-live-runs", "--policy", "heuristic", *options)
-                self.assertEqual(code, 2)
-                self.assertIn("--vault-key-gap-ms requires", message)
-
     def test_quick_cross_gap_requires_the_experiment_and_valid_bounds(self):
         for options in (
             ("--quick-cross-gap-ms", "10"),
-            ("--manual-vault", "--manual-trail-assist", "--telemetry", "--quick-strip-keys",
+            ("--manual-vault", "--manual-trail-assist", "--telemetry", "--quick-trail-crossing",
              "--quick-cross-gap-ms", "4"),
         ):
             with self.subTest(options=options):
                 code, message = self.refused("--allow-live-runs", "--policy", "heuristic", *options)
                 self.assertEqual(code, 2)
                 self.assertIn("--quick-cross-gap-ms requires", message)
-
-    def test_refuses_opening_vaults_without_side_vaults_to_time_them(self):
-        code, message = self.refused("--policy", "heuristic", "--allow-live-runs", "--opening-vault-s", "14")
-
-        self.assertEqual(code, 2)
-        self.assertIn("--opening-vault-s needs --side-vault-s", message)
 
     def test_refuses_a_negative_hard_stop(self):
         code, message = self.refused("--policy", "heuristic", "--allow-live-runs", "--hard-stop-s", "-1")
@@ -412,34 +356,6 @@ class OptionCheckTests(unittest.TestCase):
             kwargs = self.env_kwargs(flag)
             self.assertEqual({other: kwargs[other] for other in off}, {**off, name: True})
 
-    def test_hands_the_vault_strip_margin_to_the_advisor_only_when_asked_to(self):
-        for extra, expected in (([], None), (["--vault-strip-margin-s", "0.1"], 0.1)):
-            with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
-                self.env_kwargs(*extra)
-
-            self.assertEqual(advisor_class.call_args.args[0].vault_strip_margin_s, expected)
-
-    def test_turns_the_advisors_own_vaults_off_only_when_asked_to(self):
-        for extra, expected in (([], True), (["--no-vault"], False)):
-            with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
-                self.env_kwargs(*extra)
-
-            self.assertEqual(advisor_class.call_args.args[0].vault, expected)
-
-    def test_enables_trail_jump_exit_only_when_asked_to(self):
-        for extra, expected in (([], False), (["--trail-jump-exit"], True)):
-            with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
-                self.env_kwargs("--air-trail", "--cornered-exit", *extra)
-            self.assertEqual(advisor_class.call_args.args[0].trail_jump_exit, expected)
-
-    def test_strip_vault_is_opt_in_and_independent_of_general_vaults(self):
-        for extra, expected in ((["--no-vault"], False), (["--no-vault", "--strip-vault"], True)):
-            with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
-                self.env_kwargs(*extra)
-            params = advisor_class.call_args.args[0]
-            self.assertFalse(params.vault)
-            self.assertEqual(params.strip_vault, expected)
-
     def test_logs_a_five_millisecond_trail_switch_without_rounding(self):
         finished = {"outcome": "hit", "finished": False, "distance_km": 10.0, "run_time_s": 12.0}
         argv = [
@@ -459,15 +375,6 @@ class OptionCheckTests(unittest.TestCase):
         models = [call.args[1]["model"] for call in append.call_args_list if "model" in call.args[1]]
         self.assertTrue(models)
         self.assertTrue(all("+trail-late+0.005" in model for model in models))
-
-    def test_hands_the_opening_vault_to_the_advisor_within_bounds_only_when_asked_to(self):
-        side = ["--side-vault-s", "0.06"]
-        cases = ((side, None), (side + ["--opening-vault-s", "14"], 14.0), (side + ["--opening-vault-s", "99"], 30.0))
-        for extra, expected in cases:
-            with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
-                self.env_kwargs(*extra)
-
-            self.assertEqual(advisor_class.call_args.args[0].opening_vault_s, expected)
 
     def test_hands_the_lane_options_to_the_advisor_within_bounds_only_when_asked_to(self):
         cases = (
@@ -492,10 +399,11 @@ class OptionCheckTests(unittest.TestCase):
             )
 
     def test_hands_steady_lanes_to_the_advisor_only_when_asked_and_rejects_it_for_a_model(self):
-        for flags, expected in (([], False), (["--steady-lanes"], True)):
+        # Autoplay always keeps to steady lanes now; the option is still accepted.
+        for flags in ([], ["--steady-lanes"]):
             with mock.patch("evaluate.StrategyAdvisor") as advisor_class:
                 self.env_kwargs(*flags)
-            self.assertEqual(advisor_class.call_args.args[0].steady_lanes, expected)
+            self.assertTrue(advisor_class.call_args.args[0].steady_lanes)
         code, message = self.refused("model.zip", "--allow-live-runs", "--steady-lanes")
         self.assertEqual(code, 2)
         self.assertIn("--steady-lanes requires --policy heuristic", message)
@@ -521,6 +429,27 @@ class OptionCheckTests(unittest.TestCase):
             self.assertIn(
                 "--strip-jump-commit-s, --cornered-exit and --trail-stay-jump require --policy heuristic", message
             )
+
+
+class Leg2VaultLearningTests(unittest.TestCase):
+    @staticmethod
+    def row(arm, reward):
+        return {"arm_ms": str(arm), "reward": "" if reward is None else str(reward)}
+
+    def test_tries_every_arm_before_trusting_any(self):
+        rows = [self.row(arm, 8.0) for arm in LEG2_VAULT_ARMS_MS for _ in range(2)]
+        rows += [self.row(LEG2_VAULT_ARMS_MS[0], 8.0), self.row(LEG2_VAULT_ARMS_MS[1], None)]
+        self.assertEqual(choose_leg2_vault_arm(rows), LEG2_VAULT_ARMS_MS[1])
+
+    def test_then_prefers_the_arm_with_the_best_leg2_charge(self):
+        best = LEG2_VAULT_ARMS_MS[2]
+        rows = [self.row(arm, 9.5 if arm == best else 6.0) for arm in LEG2_VAULT_ARMS_MS for _ in range(30)]
+        self.assertEqual(choose_leg2_vault_arm(rows), best)
+
+    def test_rewards_leg2_charge_scores_a_leg2_crash_zero_and_ignores_runs_short_of_leg2(self):
+        self.assertEqual(leg2_vault_reward(True, 7.4), 7.4)
+        self.assertEqual(leg2_vault_reward(True, None), 0.0)
+        self.assertIsNone(leg2_vault_reward(False, None))
 
 
 class ResultPanelTextTests(unittest.TestCase):

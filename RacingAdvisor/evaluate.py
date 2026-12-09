@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import random
 import sys
 import time
@@ -22,7 +23,37 @@ from telemetry import RunRecorder
 ALGORITHMS = ("ppo", "dqn")
 # A batch restarts the game after an environment error, but gives up after this many in a row.
 MAX_CONSECUTIVE_ERRORS = 5
+# Vault and double-car options, refused now autoplay plays strips and trails only (the code stays, switched off).
+AUTOPLAY_DISABLED_OPTIONS = (
+    ("--strip-vault", "strip_vault"),
+    ("--side-vault-s", "side_vault_s"),
+    ("--opening-vault-s", "opening_vault_s"),
+    ("--single-strip-vault", "single_strip_vault"),
+    ("--quick-strip-keys", "quick_strip_keys"),
+    ("--unattended-vault", "unattended_vault"),
+    ("--auto-double-trail", "auto_double_trail"),
+    ("--auto-trail-jump-lead-s", "auto_trail_jump_lead_s"),
+    ("--vault-key-gap-ms", "vault_key_gap_ms"),
+    ("--vault-land-far", "vault_land_far"),
+    ("--vault-strip-margin-s", "vault_strip_margin_s"),
+    ("--air-trail", "air_trail"),
+    ("--trail-jump-exit", "trail_jump_exit"),
+)
 LOG_FIELDS = ("timestamp", "automated", "model", "run", "outcome", "distance_km", "run_time_s", "reward")
+# Second-leg autoplay vaults (--leg2-vault) start about Calais: the ferry resets charge at about 1,239 km.
+LEG2_VAULT_FROM_KM = 1240.0
+# Jump-to-arrow gaps tried run by run with --learn-leg2-vault; 0 sends no vault, as the control.
+LEG2_VAULT_ARMS_MS = (0, 50, 80, 110)
+# A run's charge at this HUD time scores its arm: both strip spawn paths have collected the same 11 second-leg
+# strips by then (pickups at 89.3-121.9 s or 90.2-123.4 s in 210 clean runs of 2-8 Dec 2026).
+LEG2_VAULT_REWARD_TIME_S = 124.5
+LEG2_VAULT_MIN_TRIES = 3
+LEG2_VAULT_EXPLORATION = 2.0
+LEG2_VAULT_LOG = config.LOG_DIR / "leg2-vault-learning.csv"
+LEG2_VAULT_FIELDS = (
+    "timestamp", "run", "arm_ms", "outcome", "distance_km", "run_time_s", "reached_leg2", "charge_at_124_5_s",
+    "vaults", "reward",
+)
 METRIC_FIELDS = ("timestamp", "model", "run", "outcome", "distance_km", *DrivingMetrics().summary())
 ADVISOR_METRICS = (
     "hits",
@@ -260,7 +291,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--manual-trail-assist",
         action="store_true",
-        help="Hold the first strip and jump its own-lane obstacle; the player handles vaulting, trail lane changes and the return jump. After the grounded return, focus on the next strip. Requires --manual-vault and a visible heuristic run; --unattended-vault disables this handover.",
+        help="Watch the player's keys: the advisor drops any plan they overlap and sends nothing until the player's jump or lane change is over, so vaults and the double-car trail can be done by hand. Requires --manual-vault and a visible heuristic run.",
     )
     parser.add_argument(
         "--quick-strip-keys",
@@ -276,6 +307,25 @@ def parse_args() -> argparse.Namespace:
         "--single-strip-vault",
         action="store_true",
         help="Experiment: send an arrow toward a measured adjacent rival after a post-strip jump (50 ms by default), returning if the original lane is safer. From 14 s until approximately the ferry. Requires --manual-trail-assist and --telemetry.",
+    )
+    parser.add_argument(
+        "--leg2-vault",
+        action="store_true",
+        help=(
+            "Autoplay vaults in the second leg only: from about Calais (1,240 km, after the ferry resets charge), a "
+            "jump off a strip with a rival car passing beside the car also steers over it (one arrow 50 ms after "
+            "the jump, and back if the original lane is safer), never with another strip in sight. Requires "
+            "--manual-trail-assist and --telemetry."
+        ),
+    )
+    parser.add_argument(
+        "--learn-leg2-vault",
+        action="store_true",
+        help=(
+            "With --leg2-vault, pick each run's jump-to-arrow gap (no vault, 50, 80 or 110 ms) by UCB1 from "
+            "logs/leg2-vault-learning.csv, scored by the charge at 124.5 s (0 for a stop in the second leg before "
+            "then); every run adds a row."
+        ),
     )
     parser.add_argument(
         "--vault-key-gap-ms",
@@ -359,7 +409,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--early-post-strip-jump",
         action="store_true",
-        help="Heuristic experiment: jump shortly after estimated full-strip clearance for a following short obstacle, or in manual-vault mode for a nearby adjacent rival, subject to safety checks.",
+        help=(
+            "Heuristic experiment: jump shortly after estimated full-strip clearance for a following short obstacle "
+            "in the car's lane, subject to safety checks. Its adjacent-rival jump is off in strips-and-trails-only "
+            "autoplay."
+        ),
     )
     parser.add_argument(
         "--cornered-exit",
@@ -428,6 +482,11 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--mute",
+        action="store_true",
+        help="Start the browser with its audio muted (Chromium --mute-audio); no key is sent to the game.",
+    )
+    parser.add_argument(
         "--page-diagnostics",
         action="store_true",
         help=(
@@ -466,6 +525,43 @@ def result_panel_text(env: BrowserRacingEnv) -> str | None:
         return env.observe()[0].result_text
     except (PlaywrightError, RuntimeError):
         return None
+
+
+def leg2_vault_reward(reached_leg2: bool, charge_pct: float | None) -> float | None:
+    """A run's score for the leg-2 vault learner: its charge at LEG2_VAULT_REWARD_TIME_S, 0 if it stopped in the
+    second leg before then, or None (no evidence either way) if it never reached the second leg."""
+    if not reached_leg2:
+        return None
+    return 0.0 if charge_pct is None else float(charge_pct)
+
+
+def load_leg2_vault_rows(path: Path) -> list[dict[str, str]]:
+    if not path.exists():
+        return []
+    with path.open(newline="", encoding="utf-8") as file:
+        return list(csv.DictReader(file))
+
+
+def choose_leg2_vault_arm(rows: list[dict[str, str]]) -> int:
+    """UCB1 over LEG2_VAULT_ARMS_MS from the scored rows of the leg-2 vault log, after trying each arm
+    LEG2_VAULT_MIN_TRIES times (the least tried first, in order)."""
+    rewards: dict[int, list[float]] = {arm: [] for arm in LEG2_VAULT_ARMS_MS}
+    for row in rows:
+        try:
+            arm, reward = int(float(row.get("arm_ms") or "")), float(row.get("reward") or "")
+        except ValueError:
+            continue
+        if arm in rewards:
+            rewards[arm].append(reward)
+    fewest = min(len(scores) for scores in rewards.values())
+    if fewest < LEG2_VAULT_MIN_TRIES:
+        return next(arm for arm in LEG2_VAULT_ARMS_MS if len(rewards[arm]) == fewest)
+    total = sum(len(scores) for scores in rewards.values())
+    return max(
+        LEG2_VAULT_ARMS_MS,
+        key=lambda arm: sum(rewards[arm]) / len(rewards[arm])
+        + LEG2_VAULT_EXPLORATION * math.sqrt(math.log(total) / len(rewards[arm])),
+    )
 
 
 def load_advisor_params(path: Path, adaptive: bool) -> AdvisorParams:
@@ -588,6 +684,14 @@ def main() -> int:
     if args.manual_start and (args.policy != "heuristic" or args.headless):
         print("--manual-start needs a visible browser and --policy heuristic.", file=sys.stderr)
         return 2
+    disabled = [flag for flag, dest in AUTOPLAY_DISABLED_OPTIONS if getattr(args, dest) not in (None, False)]
+    if disabled:
+        print(
+            f"{', '.join(disabled)}: vaulting and the double-car trail are disabled in autoplay, which plays strips "
+            "and trails only; vault by hand with --manual-vault.",
+            file=sys.stderr,
+        )
+        return 2
     if args.unattended_vault and not args.single_strip_vault:
         print("--unattended-vault requires --single-strip-vault.", file=sys.stderr)
         return 2
@@ -608,6 +712,12 @@ def main() -> int:
         return 2
     if args.manual_trail_assist and (args.policy != "heuristic" or args.headless or not args.manual_vault):
         print("--manual-trail-assist requires --manual-vault, --policy heuristic and a visible browser.", file=sys.stderr)
+        return 2
+    if args.leg2_vault and (args.policy != "heuristic" or not args.manual_trail_assist or not args.telemetry):
+        print("--leg2-vault requires --manual-trail-assist and --telemetry (and --policy heuristic).", file=sys.stderr)
+        return 2
+    if args.learn_leg2_vault and not args.leg2_vault:
+        print("--learn-leg2-vault requires --leg2-vault.", file=sys.stderr)
         return 2
     if (args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault) and (
         not args.manual_trail_assist or not args.telemetry
@@ -749,6 +859,13 @@ def main() -> int:
         params = replace(params, auto_double_trail=True)
         if args.auto_trail_jump_lead_s is not None:
             params = replace(params, auto_trail_jump_lead_s=args.auto_trail_jump_lead_s)
+    if args.policy == "heuristic":
+        # Autoplay plays strips and trails only; the player does every vault and the double-car trail.
+        params = replace(
+            params, strip_trail_only=True, steady_lanes=True, vault=False, air_vault=False, manual_trail_assist=False
+        )
+    if args.leg2_vault:
+        params = replace(params, strip_vault_from_km=LEG2_VAULT_FROM_KM)
     advisor = StrategyAdvisor(params)
     policy_name = str(args.model) if model is not None else "heuristic"
     # Tells these runs apart in the logs.
@@ -813,6 +930,10 @@ def main() -> int:
         policy_name += "+no-vault"
     if params.strip_vault:
         policy_name += "+strip-vault"
+    if params.strip_trail_only:
+        policy_name += "+strips-trails-only"
+    if args.leg2_vault:
+        policy_name += "+leg2-vault" + ("-learned" if args.learn_leg2_vault else "")
     env = BrowserRacingEnv(
         allow_live_runs=True,
         max_live_runs=args.runs,
@@ -823,11 +944,14 @@ def main() -> int:
         stop_on_strip_warning=args.stop_on_strip_warning,
         recorder=RunRecorder() if args.telemetry else None,
         page_diagnostics=args.page_diagnostics,
+        mute=args.mute,
         hard_stop_s=args.hard_stop_s,
         stop_before_standstill_s=args.stop_before_standstill_s,
         manual_vault=args.manual_vault,
         manual_trail_assist=args.manual_trail_assist,
-        quick_strip_keys=args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault,
+        quick_strip_keys=(
+            args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault or args.leg2_vault
+        ),
         manual_start=args.manual_start,
         restart_in_page=args.restart_in_page,
     )
@@ -838,19 +962,34 @@ def main() -> int:
             f"Standstill stop: a run whose charge is gone is closed {args.stop_before_standstill_s:g} s before it "
             "would coast to a stop."
         )
+    if args.policy == "heuristic":
+        print(
+            "Autoplay: strips and trails only. It rides every strip to its end, dodges or jumps obstacles, has no "
+            "middle-lane preference, follows no trail before the first strip, then moves early into a trail's lane "
+            "(even two lanes away) unless that trail is two lanes from the next strip, leaves it to be lined up 0.4 s "
+            "before the next strip (two-lane moves as soon as "
+            "they work), and jumps to stay in a lane only with 1 s clear after landing; with a strip in sight in "
+            "another lane, jumps follow the obstacle after that strip in its lane; it leaves a lane for a strip "
+            "only 0.10 s or more before the next cone there; "
+            + (
+                f"from {LEG2_VAULT_FROM_KM:g} km only, a post-strip jump with a rival beside it also vaults that "
+                "rival, never with another strip in sight."
+                if args.leg2_vault else "it makes no vaults."
+            ),
+            flush=True,
+        )
     if args.manual_vault:
         print(
-            "Manual vault: send vault lane keys by hand while the car is in the air"
-            + (", except for the enabled post-strip vault experiment. "
-               if args.quick_strip_keys or args.single_strip_vault else ". ")
+            "Manual vault: do every vault and the double-car trail by hand"
+            + (" (the advisor sends nothing until your jump or lane change is over). "
+               if args.manual_trail_assist else ". ")
             + "Where the car lands is read off the camera."
         )
     if args.manual_start:
         print("Manual opening: drive yourself; press H after your third vault and landing to hand over.")
     if args.manual_trail_assist and not args.unattended_vault:
         print(
-            "Manual double trail: the advisor jumps the obstacle after the first strip; "
-            "you handle vaulting, lane changes and the return jump. The advisor resumes after you land.",
+            "Manual keys: your keys are watched; the advisor drops any plan they overlap and waits for your landing.",
             flush=True,
         )
     if args.unattended_vault:
@@ -906,6 +1045,19 @@ def main() -> int:
                     env.recorder.event(f"quick crossing target {gap_ms:g} ms")
                     if args.quick_strip_keys:
                         env.recorder.event(f"quick vault arrow target {vault_ms:g} ms")
+            leg2_arm = round(advisor.params.auto_vault_gap_s * 1000) if args.leg2_vault else None
+            if args.learn_leg2_vault:
+                leg2_arm = choose_leg2_vault_arm(load_leg2_vault_rows(LEG2_VAULT_LOG))
+                advisor.params = replace(
+                    advisor.params,
+                    strip_vault_from_km=LEG2_VAULT_FROM_KM if leg2_arm else None,
+                    auto_vault_gap_s=leg2_arm / 1000.0 if leg2_arm else AdvisorParams.auto_vault_gap_s,
+                )
+                label = f"arrow {leg2_arm} ms after the jump" if leg2_arm else "off (control)"
+                print(f"Run {run}: leg-2 vault {label}", flush=True)
+                if env.recorder is not None:
+                    env.recorder.event(f"leg2 vault arm {leg2_arm} ms")
+            reached_leg2, leg2_charge, leg2_charge_seen, vaults = False, None, False, 0
             advisor.reset()
             metrics = DrivingMetrics()
             total_reward = 0.0
@@ -918,7 +1070,9 @@ def main() -> int:
                 fast_jump_gap_s = None
                 if args.manual_start and not env.handover_ready():
                     action, press_delay_s, key_gap_s = 0, 0.0, None
-                elif (args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault) and env.fast_keys_pending:
+                elif (
+                    args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault or args.leg2_vault
+                ) and env.fast_keys_pending:
                     action, press_delay_s, key_gap_s = 0, 0.0, None
                 elif model is not None:
                     action, _ = model.predict(obs, deterministic=not args.stochastic)
@@ -932,6 +1086,8 @@ def main() -> int:
                     fast_gap_s = advisor.fast_gap_s
                     fast_jump_gap_s = advisor.fast_jump_gap_s
                     metrics.note_advice(advisor.note)
+                    if advisor.note and "post-strip vault" in advisor.note:
+                        vaults += 1
                     if advisor.note and env.recorder is not None:
                         env.recorder.event(advisor.note)
                 obs, reward, terminated, truncated, info = env.step(
@@ -942,6 +1098,12 @@ def main() -> int:
                 if info.get("action_cancelled_for_manual_input"):
                     advisor.cancel_manual_overlap()
                 metrics.update(previous_view, int(action), previous_state, env.hud_state, time.perf_counter())
+                hud = env.hud_state
+                if args.leg2_vault and hud is not None:
+                    reached_leg2 = reached_leg2 or (hud.distance_km or 0) >= LEG2_VAULT_FROM_KM
+                    if not leg2_charge_seen and (hud.run_time_s or 0) >= LEG2_VAULT_REWARD_TIME_S:
+                        leg2_charge = hud.charge_fine_pct if hud.charge_fine_pct is not None else hud.charge_pct
+                        leg2_charge_seen = leg2_charge is not None
                 total_reward += reward
                 done = terminated or truncated
 
@@ -1015,6 +1177,22 @@ def main() -> int:
                     )
             if info["finished"] and info["run_time_s"] is not None:
                 best_time = info["run_time_s"] if best_time is None else min(best_time, info["run_time_s"])
+            if args.leg2_vault and "error" not in info:
+                leg2_reward = leg2_vault_reward(reached_leg2, leg2_charge)
+                append_log(
+                    LEG2_VAULT_LOG,
+                    {
+                        "timestamp": timestamp, "run": run, "arm_ms": leg2_arm, "outcome": outcome,
+                        "distance_km": info["distance_km"], "run_time_s": info["run_time_s"],
+                        "reached_leg2": reached_leg2, "charge_at_124_5_s": leg2_charge, "vaults": vaults,
+                        "reward": "" if leg2_reward is None else leg2_reward,
+                    },
+                    LEG2_VAULT_FIELDS,
+                )
+                print(
+                    f"Leg-2 vault: arm {leg2_arm} ms, {vaults} vault(s), charge at "
+                    f"{LEG2_VAULT_REWARD_TIME_S:g} s {leg2_charge}, reward {leg2_reward}", flush=True,
+                )
             print(
                 f"Run {run}: {outcome}, distance={info['distance_km']} km, "
                 f"time={info['run_time_s']} s, reward={total_reward:.2f}"

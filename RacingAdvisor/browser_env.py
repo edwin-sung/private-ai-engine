@@ -402,6 +402,7 @@ class BrowserRacingEnv(gym.Env):
         stop_on_strip_warning: bool = False,
         recorder: RunRecorder | None = None,
         page_diagnostics: bool = False,
+        mute: bool = False,
         hard_stop_s: float | None = config.HARD_STOP_RUN_TIME_S,
         stop_before_standstill_s: float | None = None,
         manual_vault: bool = False,
@@ -434,6 +435,7 @@ class BrowserRacingEnv(gym.Env):
         self.stop_on_strip_warning = stop_on_strip_warning
         self.recorder = recorder
         self.page_diagnostics = page_diagnostics
+        self.mute = mute
         self.hard_stop_s = hard_stop_s or None
         self.stop_before_standstill_s = stop_before_standstill_s or None
         # A player sends a vault's lane keys in the air by hand: read where the car landed off the camera.
@@ -514,6 +516,8 @@ class BrowserRacingEnv(gym.Env):
                 channel=self.channel,
                 headless=self.headless,
                 viewport=config.VIEWPORT,
+                # Silences the browser itself; the game's M key is not pressed, so it cannot clash with the advisor.
+                args=["--mute-audio"] if self.mute else [],
             )
             self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
             self._context.route("**/api/runs/start**", self._guard_run_start)
