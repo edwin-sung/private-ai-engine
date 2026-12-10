@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import tempfile
 import time
@@ -15,12 +16,14 @@ from browser_env import (
     PAGE_CLOCK_SCRIPT,
     PAGE_DIAGNOSTICS_DUMP_SCRIPT,
     BrowserRacingEnv,
+    BrowserSessionError,
     LiveRunLimitError,
     LiveRunNotAllowedError,
     action_wait_seconds,
     compute_reward,
     diagnostics_record,
     episode_outcome,
+    expand_view,
     hard_stop_reached,
     key_gap_seconds,
     page_clock_offset,
@@ -296,6 +299,19 @@ class ManualTrailInputTests(unittest.TestCase):
         with self.assertRaisesRegex(PlaywrightError, "Could not confirm"):
             env._lane_view(None)
 
+    def test_resized_race_canvas_warns_once(self):
+        env = BrowserRacingEnv()
+        capture = (np.zeros((2, 2, 4), dtype=np.uint8), None, None)
+        with mock.patch("browser_env.decode_lane_capture", return_value=capture), \
+             mock.patch("browser_env.build_lane_view", return_value=LaneView.empty()), \
+             mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            env._lane_view({"canvasHeight": 396, "trackHeight": 396})
+            self.assertEqual(err.getvalue(), "")
+            env._lane_view({"canvasHeight": 396, "trackHeight": 554})
+            env._lane_view({"canvasHeight": 396, "trackHeight": 554})
+
+        self.assertEqual(err.getvalue().count("Ctrl+0"), 1)
+
 
 class StepWiringTests(unittest.TestCase):
     RAW = {
@@ -375,6 +391,19 @@ class StepWiringTests(unittest.TestCase):
         self.assertEqual(env._player_lane.lane, 2)
         self.assertFalse(env.manual_opening)
 
+    def test_manual_only_never_hands_over_even_after_h(self):
+        env = self.env(manual_start=True, manual_only=True)
+        env._page.evaluate.side_effect = lambda script, *args: (
+            True if script == "() => window.__racingHandover" else None
+        )
+        env._vision_lane = 2
+        for _ in range(3):
+            self.assertFalse(env.handover_ready())
+        self.assertTrue(env.manual_opening)
+        with self.assertRaisesRegex(ValueError, "manual opening"):
+            env.step(3)
+        env._page.keyboard.press.assert_not_called()
+
     def test_manual_handover_fails_explicitly_if_the_observer_is_missing(self):
         env = self.env(manual_start=True)
         env._page.evaluate.return_value = None
@@ -445,6 +474,16 @@ class SetbackTests(unittest.TestCase):
         self.assertEqual((truncated, info["outcome"]), (True, "missed-strip"))
         self.assertIsNone(env._page)
 
+    def test_stop_at_last_hit_cuts_off_only_once_the_next_hit_ends_the_run(self):
+        env = StopBeforeEndTests().env("NEXT HIT ENDS IT", stop_at_last_hit=True)
+        _, _, terminated, truncated, info = env.step(0)
+        self.assertEqual((terminated, truncated, info["outcome"]), (False, True, "last-hit"))
+        self.assertIsNone(env._page)
+
+        env = StopBeforeEndTests().env("1 SPARE HIT", stop_at_last_hit=True)
+        _, _, _, truncated, _ = env.step(0)
+        self.assertFalse(truncated)
+
     def test_restart_in_page_pauses_a_cut_off_run_and_falls_back_to_closing(self):
         for prompt_shows in (True, False):
             with self.subTest(prompt_shows=prompt_shows):
@@ -482,6 +521,15 @@ class SetbackTests(unittest.TestCase):
         start.click.assert_not_called()
         page.reload.assert_not_called()
         self.assertEqual(env.live_runs_started, 1)
+
+    def test_larger_view_is_switched_back_on_before_each_run_starts(self):
+        env = BrowserRacingEnv(allow_live_runs=True, max_live_runs=2, restart_in_page=True, larger_view=True)
+        env._page = mock.Mock()
+        env._page.locator.return_value.is_visible.return_value = False
+        with mock.patch("browser_env.expand_view") as expand, mock.patch.object(env, "_restart_in_page") as restart:
+            restart.side_effect = lambda: expand.assert_called_once_with(env._page) or True
+            env._start_run()
+        restart.assert_called_once()
 
     def test_restart_in_page_waits_for_h_then_reopens_the_prompt_before_confirming(self):
         env = BrowserRacingEnv(allow_live_runs=True, max_live_runs=2, restart_in_page=True, manual_start=True)
@@ -551,6 +599,17 @@ class StripWarningTests(unittest.TestCase):
             _, _, _, truncated, info = env.step(0)
             self.assertEqual((truncated, info["setback"]), (False, None))
         # Text still up after the hit label is long gone is a warning of its own.
+        _, _, _, truncated, info = env.step(0)
+        self.assertEqual((truncated, info["outcome"]), (True, "strip-warning"))
+
+    def test_a_clip_the_advisor_chose_is_not_a_strip_warning(self):
+        env = self.env(stop_on_strip_warning=True)
+
+        env.excuse_strip_warning()
+        for _ in range(config.HIT_LABEL_QUIET_STEPS + 1):
+            _, _, _, truncated, info = env.step(0)
+            self.assertEqual((truncated, info["setback"]), (False, None))
+        # Text still up once the chosen clip's label is long gone is a warning of its own.
         _, _, _, truncated, info = env.step(0)
         self.assertEqual((truncated, info["outcome"]), (True, "strip-warning"))
 
@@ -1010,6 +1069,40 @@ class HumanPacingTests(unittest.TestCase):
         self.assertAlmostEqual(key_gap_seconds(0.35, 0.12), 0.12)
         self.assertAlmostEqual(key_gap_seconds(0.35, 0.01), floor)
         self.assertEqual(key_gap_seconds(0.35, 1.0), 0.35)
+
+
+class LargerViewTests(unittest.TestCase):
+    def page(self, labels):
+        page = mock.Mock()
+        button = page.locator.return_value
+        button.inner_text.side_effect = labels
+        return page, button
+
+    def test_clicks_larger_view_once_and_waits_for_the_compact_view_label(self):
+        page, button = self.page(["\u2922 Larger view", "\u2922 Larger view", "\u2921 Compact view"])
+
+        expand_view(page, timeout_s=1.0, poll_s=0.0)
+
+        page.locator.assert_called_with(config.LARGER_VIEW_SELECTOR)
+        button.click.assert_called_once()
+
+    def test_leaves_a_page_already_in_larger_view_alone(self):
+        page, button = self.page(["\u2921 Compact view"])
+
+        expand_view(page, timeout_s=1.0, poll_s=0.0)
+
+        button.click.assert_not_called()
+
+    def test_raises_if_the_view_never_switches(self):
+        page, button = self.page(None)
+        button.inner_text.return_value = "Larger view"
+
+        with self.assertRaises(BrowserSessionError):
+            expand_view(page, timeout_s=0.05, poll_s=0.01)
+
+    def test_hands_larger_view_to_the_environment_off_by_default(self):
+        self.assertFalse(BrowserRacingEnv().larger_view)
+        self.assertTrue(BrowserRacingEnv(larger_view=True).larger_view)
 
 
 if __name__ == "__main__":

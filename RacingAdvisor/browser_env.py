@@ -319,6 +319,22 @@ def should_stop_before_end(state: HudState) -> bool:
     )
 
 
+def expand_view(page: Any, timeout_s: float = config.LARGER_VIEW_TIMEOUT_S, poll_s: float = 0.05) -> None:
+    """Press the game's "Larger view" pill unless it is already on, and wait until its label shows it is."""
+    button = page.locator(config.LARGER_VIEW_SELECTOR)
+    # The label starts with an arrow icon ("\u2922 Larger view" / "\u2921 Compact view").
+    if config.LARGER_VIEW_ACTIVE_LABEL in button.inner_text():
+        return
+    button.click()
+    deadline = time.perf_counter() + timeout_s
+    while True:
+        if config.LARGER_VIEW_ACTIVE_LABEL in button.inner_text():
+            return
+        if time.perf_counter() >= deadline:
+            raise BrowserSessionError("The game's Larger view did not switch on.")
+        time.sleep(poll_s)
+
+
 def hard_stop_reached(state: HudState, limit_s: float | None) -> bool:
     """True once the run timer shows the hard stop with the run still going (not finished, no result up)."""
     return (
@@ -400,6 +416,7 @@ class BrowserRacingEnv(gym.Env):
         stop_on_hit: bool = False,
         stop_on_missed_strip: bool = False,
         stop_on_strip_warning: bool = False,
+        stop_at_last_hit: bool = False,
         recorder: RunRecorder | None = None,
         page_diagnostics: bool = False,
         mute: bool = False,
@@ -410,6 +427,9 @@ class BrowserRacingEnv(gym.Env):
         quick_strip_keys: bool = False,
         manual_start: bool = False,
         restart_in_page: bool = False,
+        record_video_dir: Path | None = None,
+        manual_only: bool = False,
+        larger_view: bool = False,
     ) -> None:
         super().__init__()
         if max_live_runs < 0:
@@ -433,6 +453,7 @@ class BrowserRacingEnv(gym.Env):
         self.stop_on_hit = stop_on_hit
         self.stop_on_missed_strip = stop_on_missed_strip
         self.stop_on_strip_warning = stop_on_strip_warning
+        self.stop_at_last_hit = stop_at_last_hit
         self.recorder = recorder
         self.page_diagnostics = page_diagnostics
         self.mute = mute
@@ -450,9 +471,17 @@ class BrowserRacingEnv(gym.Env):
         self._fast_lane_candidate: int | None = None
         self._fast_lane_count = 0
         self.manual_start = manual_start
+        # The player drives the whole run: H never hands over (with restart_in_page it still starts the next run).
+        self.manual_only = manual_only
         self.manual_opening = manual_start
         # Pause a cut-off run with the game's own "Restart run" and confirm it for the next run, in the same window.
         self.restart_in_page = restart_in_page
+        # Maximised window with the game's "Larger view" on: more road ahead (config.use_view(larger=True) remaps it).
+        self.larger_view = larger_view
+        # Playwright records the whole browser window to a .webm here (finished when the browser closes).
+        self.record_video_dir = None if record_video_dir is None else Path(record_video_dir)
+        self._video_started_at: float | None = None
+        self._video_path: str | None = None
         self._page_used = False
         self._handover_requested = False
         self._handover_lane: int | None = None
@@ -492,8 +521,10 @@ class BrowserRacingEnv(gym.Env):
         self._state: HudState | None = None
         self._steps = 0
         self._last_hit_step: int | None = None
+        self._excused_warning_step: int | None = None
         self._last_action_at: float | None = None
         self._dividers: tuple[float, float] | None = None
+        self._resized_warned = False
         self._shaper = StrategyShaper()
         self._scroll = ScrollEstimator()
         self._player_lane = PlayerLaneTracker(
@@ -511,15 +542,35 @@ class BrowserRacingEnv(gym.Env):
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         try:
             self._playwright = sync_playwright().start()
+            video: dict[str, Any] = {}
+            if self.record_video_dir is not None:
+                self.record_video_dir.mkdir(parents=True, exist_ok=True)
+                size = config.LARGER_VIEW_SCREEN if self.larger_view else config.VIEWPORT
+                video = {"record_video_dir": str(self.record_video_dir), "record_video_size": size}
+            args = ["--mute-audio"] if self.mute else []  # silences the browser; the game's M key is never pressed
+            if self.larger_view:
+                # Maximised, with the window's own size as the page size (a null viewport cannot set the pixel
+                # density; the 2560x1440 screen runs at 100% scaling, so it is 1 as in the compact view).
+                window: dict[str, Any] = {"no_viewport": True}
+                args.append("--start-maximized")
+            else:
+                # Same pixel density headed or headless, so manual recordings match autoplay's canvas.
+                window = {"viewport": config.VIEWPORT, "device_scale_factor": 1}
             self._context = self._playwright.chromium.launch_persistent_context(
                 user_data_dir=str(self.profile_dir),
                 channel=self.channel,
                 headless=self.headless,
-                viewport=config.VIEWPORT,
-                # Silences the browser itself; the game's M key is not pressed, so it cannot clash with the advisor.
-                args=["--mute-audio"] if self.mute else [],
+                args=args,
+                **window,
+                **video,
             )
             self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+            # The recording starts with the page, not the browser: timed from the launch, the slow-motion overlay
+            # ran 0.75-0.80 s behind the HUD in the video (5 manual runs of 10 Dec 2026).
+            self._video_started_at = time.perf_counter()
+            self._video_path = None
+            if self.record_video_dir is not None and self._page.video is not None:
+                self._video_path = str(Path(self._page.video.path()).resolve())
             self._context.route("**/api/runs/start**", self._guard_run_start)
             if self.page_diagnostics:
                 self._page.add_init_script(page_diagnostics_script(config.GAME_HOST))
@@ -547,6 +598,8 @@ class BrowserRacingEnv(gym.Env):
             self._page.locator(config.CHARGE_METER_SELECTOR).wait_for(
                 state="visible", timeout=config.PAGE_LOAD_TIMEOUT_MS
             )
+            if self.larger_view:
+                expand_view(self._page)
             if self.quick_strip_keys:
                 self._cdp = self._context.new_cdp_session(self._page)
         except AuthenticationRequiredError:
@@ -587,6 +640,16 @@ class BrowserRacingEnv(gym.Env):
             return LaneView.empty()
         rgba, row_white, row_samples = capture
         canvas_height = float(raw["canvasHeight"])
+        track_height = raw.get("trackHeight")
+        if track_height is not None and float(track_height) != canvas_height and not self._resized_warned:
+            # Autoplay's race canvas matches the 396 px background; a zoomed or resized manual window does not.
+            self._resized_warned = True
+            print(
+                f"Race canvas is {float(track_height):.0f} px tall, not {canvas_height:.0f} px as in autoplay: "
+                "press Ctrl+0 to reset browser zoom and do not resize the window.",
+                file=sys.stderr,
+                flush=True,
+            )
         self.last_lane_capture = (rgba, canvas_height)
         view = build_lane_view(rgba, row_white, row_samples, canvas_height, self._dividers)
         self._vision_lane = view.player_lane
@@ -728,6 +791,10 @@ class BrowserRacingEnv(gym.Env):
             if self.recorder is not None:
                 self.recorder.start()
                 self._inputs_captured = False
+                if self._video_path is not None and self._video_started_at is not None:
+                    # Telemetry time t is at video time t + this offset (the video starts with the browser).
+                    offset = time.perf_counter() - self._video_started_at - self.recorder.elapsed()
+                    self.recorder.event(f"video {offset:.3f} {self._video_path}")
             # A start blocked earlier was aborted before it reached the game, so it does not hold up this run.
             self._unexpected_run_start = False
             try:
@@ -738,6 +805,7 @@ class BrowserRacingEnv(gym.Env):
                 raise PlaywrightError("Unexpected run-start request blocked.")
             self._last_action_at = None
             self._last_hit_step = None
+            self._excused_warning_step = None
             self._coast.clear()
             self._coast_hits = None
             self._dividers = None
@@ -745,7 +813,8 @@ class BrowserRacingEnv(gym.Env):
             self._scroll.reset()
             self._player_lane.reset()
             self._show_demo_status(
-                "MANUAL OPENING | PRESS H AFTER THIRD VAULT AND LANDING" if self.manual_start
+                "MANUAL PLAY | RECORDING, NO AUTOPLAY" if self.manual_only
+                else "MANUAL OPENING | PRESS H AFTER THIRD VAULT AND LANDING" if self.manual_start
                 else "AUTOMATED DEMO | READY"
             )
             state, frame = self.observe(focus_stage=True)
@@ -872,6 +941,8 @@ class BrowserRacingEnv(gym.Env):
         self._state = state
         # Give up on a run at its first hit, missed strip or strip warning, if asked to, and start the next one afresh.
         restart = self._restart_reason(setback, warning)
+        if restart is None and self.stop_at_last_hit and not terminated and state.spare_hits == 0:
+            restart = "last-hit"
         stopped = self.stop_before_end and not terminated and should_stop_before_end(state)
         if stopped or restart is not None:
             # Close the window before the game can end (and submit) the run itself.
@@ -891,6 +962,8 @@ class BrowserRacingEnv(gym.Env):
 
     def handover_ready(self) -> bool:
         """Accept H only after two matching camera lane readings, then seed the automated tracker."""
+        if self.manual_only:
+            return False
         if not self.manual_opening:
             return True
         if self._page is None:
@@ -938,6 +1011,11 @@ class BrowserRacingEnv(gym.Env):
             return "strip-warning"
         return None
 
+    def excuse_strip_warning(self) -> None:
+        """The advisor is about to clip a strip on purpose (an emergency jump off it, rather than a hit): the amber
+        "clipped it" label that follows is not a strip warning to stop the run on."""
+        self._excused_warning_step = self._steps
+
     def _strip_warning_shown(self) -> bool:
         """True if amber warning text ("+2% - clipped it", "MISSED STRIP / CHAIN LOST", ...) is up over the car.
 
@@ -946,6 +1024,11 @@ class BrowserRacingEnv(gym.Env):
         if self.last_lane_capture is None:
             return False
         if self._last_hit_step is not None and self._steps - self._last_hit_step <= config.HIT_LABEL_QUIET_STEPS:
+            return False
+        if (
+            self._excused_warning_step is not None
+            and self._steps - self._excused_warning_step <= config.HIT_LABEL_QUIET_STEPS + 1
+        ):
             return False
         return bool(warning_text_lines(self.last_lane_capture[0]))
 
@@ -1188,12 +1271,17 @@ class BrowserRacingEnv(gym.Env):
             if not page.evaluate("() => document.hasFocus()"):
                 raise PlaywrightError("The game window could not receive focus; click it before starting.")
         start_button = page.locator(config.START_BUTTON_SELECTOR)
+        if self.larger_view:
+            # A restart or reload can drop the game back to its compact view; the capture geometry assumes larger.
+            expand_view(page)
         if self.restart_in_page and not start_button.is_visible() and self._restart_in_page():
             page.wait_for_function(RUN_STARTED_SCRIPT, arg=run_started_args(), timeout=config.RACE_START_TIMEOUT_MS)
             return
         if not start_button.is_visible():
             page.reload(wait_until="domcontentloaded", timeout=config.PAGE_LOAD_TIMEOUT_MS)
         start_button.wait_for(state="visible", timeout=config.PAGE_LOAD_TIMEOUT_MS)
+        if self.larger_view:
+            expand_view(page)
         # Count the run before clicking so a failed start can never exceed the limit.
         self.live_runs_started += 1
         if self.recorder is not None:

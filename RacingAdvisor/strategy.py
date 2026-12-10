@@ -772,8 +772,10 @@ class AdvisorParams:
     # was 0.03 s too late.
     cornered_exit: bool = False
     # How far the clock less the HUD's run time may stray from its usual offset before the advisor takes it for a
-    # freeze of the game and plans by the game's time instead (see StrategyAdvisor._game_clock).
-    freeze_tolerance_s: float = 0.25
+    # freeze of the game and plans by the game's time instead (see StrategyAdvisor._game_clock). Between looks it
+    # strays under 0.01 s nine times in ten (53,031 looks of 110 runs), but the game pauses 0.15-0.19 s at about 901
+    # km and 1,274-1,295 km in most runs (5 manual runs of 10 Dec 2026), which a tolerance of 0.25 s never caught.
+    freeze_tolerance_s: float = 0.06
     # Air vault landing far, if set (an experiment, the owner's suggestion of 4 Dec 2026): an air vault is made where
     # either the car's own lane or the rival's lane is clear to land in, and at the key back the car lands in
     # whichever of the two has its next obstacle further away, staying over the rival's lane to land in front of it
@@ -834,6 +836,27 @@ class AdvisorParams:
     # safe return as with single_strip_vault), never with another strip in sight. The ferry resets charge at about
     # 1,239 km, so a vault before it gains nothing.
     strip_vault_from_km: float | None = None
+    # Riskier strip_vault_from_km vaults for a fuzzy search of the vault window. If set, a strip in sight blocks the
+    # vault only if it arrives (after the jump, for the car's own lane) no later than this long after landing.
+    strip_vault_strip_clear_s: float | None = None
+    # The rival may reach the car's side up to this long after the arrow does (the car is in the air above it).
+    strip_vault_enter_slack_s: float = 0.0
+    # If set, the rival must still be ahead of the car at the jump, reaching its side at least this long after it
+    # (a jump and vault over a car slightly ahead rather than exactly alongside).
+    strip_vault_min_lead_s: float | None = None
+    # If set, replaces land_clear_s for these vaults: how long before landing the rival must have passed.
+    strip_vault_land_clear_s: float | None = None
+    # In strip_trail_only, if set: up to this HUD distance a post-strip jump with a rival car passing beside it also
+    # vaults the car as strip_vault_from_km does (with its window), from the start rather than after 14 s. The 5
+    # manual runs of 10 Dec 2026 vaulted the post-strip jumps at about 1, 3 and 25-27 km every time.
+    strip_vault_opening_km: float | None = None
+    # How many opening vaults are made at most: the first three, as in those manual runs.
+    strip_vault_opening_count: int = 3
+    # If set, a second-leg (strip_vault_from_km) vault goes only into a rival pair's lane, over its rear car with
+    # the front car entering that lane within this long after the rear car has passed, and stays there to draft
+    # the front car (no return key). From the ferry on, the manual runs did this off a strip, drafted between the
+    # cars about 0.5 s, then jumped and steered out over the front car (auto_double_trail).
+    strip_vault_pair_gap_s: float | None = None
 
 # Mission objective: collect every strip, draft as much as possible, avoid hits.
 MISSION_WEIGHTS = {"strip_pickups": 10.0, "drafting_s": 3.0, "hits": -10.0}
@@ -1081,12 +1104,14 @@ class ObstacleTracker:
                 and abs(expected - gap) > self.near_slack_px
                 and any(abs(entry.front - gap) <= self.near_slack_px for entry in seen_behind)
             )
+            # A step within the gap tolerance is the same obstacle however slow the road: run 125747Z, the road
+            # crawling at the start, a cone 2 px nearer at 8 px/s was taken for another and its ghost blocked the lane.
             continuing = (
                 not successor
                 and last is not None
                 and gap is not None
                 and gap <= last[0] + self.gap_tolerance_px
-                and last[0] - gap <= 2.0 * scroll * max(now - last[1], 1e-6)
+                and last[0] - gap <= max(2.0 * scroll * max(now - last[1], 1e-6), self.gap_tolerance_px)
             )
             if continuing and gap < self.appear_gap_px and expected is not None:
                 # Nearer than the obstacle followed could have come since: the floating text in front of the car
@@ -1118,7 +1143,8 @@ class ObstacleTracker:
                 last_gap, last_time = last
                 elapsed = now - last_time
                 rate = (last_gap - gap) / elapsed if gap is not None and elapsed > 0 else math.inf
-                if successor or gap is None or gap > last_gap + self.gap_tolerance_px or rate > 2.0 * scroll:
+                jumped = gap is not None and rate > 2.0 * scroll and last_gap - gap > self.gap_tolerance_px
+                if successor or gap is None or gap > last_gap + self.gap_tolerance_px or jumped:
                     # The obstacle followed so far is no longer the nearest one in sight.
                     self._samples[index].clear()
                     ahead = self._ahead[index]
@@ -1289,6 +1315,9 @@ class StrategyAdvisor:
 
     def reset(self) -> None:
         self.obstacles.reset()
+        # Why each post-strip vault chance was taken or not, counted per run (see _single_post_strip_vault).
+        self.vault_checks: dict[str, int] = {}
+        self._opening_vaults = 0
         self._last_move_at: float | None = None
         self._last_center_at: float | None = None
         self._last_direction = 0
@@ -1562,7 +1591,7 @@ class StrategyAdvisor:
             jump = self._post_strip_rival_jump(view, current, now, step_s)
             if jump is not None:
                 return jump
-        if params.auto_double_trail and not strip_focus and not only:
+        if params.auto_double_trail and not strip_focus:
             auto = self._auto_trail_jump(view, state, current, now, step_s)
             if auto is not None:
                 return auto
@@ -1719,6 +1748,7 @@ class StrategyAdvisor:
                 known_end = not on_strip(view, params) or clear is not None
                 if known_end and (clear is None or clear <= quick_press + lead - params.jump_rise_s / 2 + 1e-9):
                     action = self._jump_after_strip(lead, now, quick, step_s, clear)
+                    blocked = action == STAY and self.note == "strip hold: jump blocked"
                     if action == JUMP and self.press_delay_s < wait:
                         self.key_gap_s = params.sequence_gap_s
                     if action == JUMP and not strip_focus and not only:
@@ -1726,9 +1756,15 @@ class StrategyAdvisor:
                             self._single_post_strip_vault(view, state, current, now, clear)
                         elif params.quick_strip_keys:
                             self._quick_post_strip_vault(view, state, current, now)
-                    elif action == JUMP and only and params.strip_vault_from_km is not None:
+                    elif action == JUMP and only and (
+                        params.strip_vault_from_km is not None or params.strip_vault_opening_km is not None
+                    ):
                         self._single_post_strip_vault(view, state, current, now, clear)
-                    return action
+                    if not blocked:
+                        return action
+                    # Blocked after all (the clearance or the obstacle's own length leaves too little rise time):
+                    # escape as for a strip whose end is too close, below, rather than holding into the obstacle.
+                    self.note = "strip hold: jump blocked, escape"
                 if only and riding and self._short(current) and self._jumpable(current, quick_press):
                     escape_horizon = params.lane_change_s + params.late_dodge_margin_s + step_s
                     if not any(
@@ -1789,7 +1825,15 @@ class StrategyAdvisor:
             if opening is not None:
                 return opening
             if free or later:
-                return self._move(current, max(free or later, key=lambda index: scores[index]), now, wait)
+                target = max(free or later, key=lambda index: scores[index])
+                # Off a strip, the car is out of its lane leave_lane_s after the key: wait for the strip to pass
+                # when that still leaves strip_exit_margin_s before the obstacle (run 132025Z clipped the strip).
+                if clear_at is not None and start > wait and (
+                    now + start + params.input_latency_s + params.leave_lane_s + params.strip_exit_margin_s
+                    <= press + until[current]
+                ):
+                    return STAY if start >= step_s else self._move(current, target, now, wait, delay=start)
+                return self._move(current, target, now, wait)
             far = self._through_middle(current, len(lanes), press, step_s)
             if far is not None:
                 self._transit = (far, now)
@@ -1925,8 +1969,9 @@ class StrategyAdvisor:
 
         The car is in the lane from `entry` (already, if `here`) and may jump from `jump_from`. Cones before the
         strip are jumped strip_jump_lead_s ahead of them (min_jump_lead_s at the latest), landing before the
-        strip arrives. The obstacle after the strip has to be short enough to jump once the strip has passed, or
-        arrive late enough to dodge after it.
+        strip arrives. The obstacle after the strip has to be short enough to jump once the strip has passed (with
+        jump_rise_s / 2 still left before it, or with a lane beside it clear to escape into), or arrive late enough
+        to dodge after it.
         """
         params = self.params
         air = self._air_s()
@@ -1940,9 +1985,11 @@ class StrategyAdvisor:
                 return None  # beside the car as it arrives in the lane
             short = leave - enter <= short_s + 0.01
             if enter >= arrives:
-                if short or here:
-                    return jumps
                 key = ends + self._strip_clear_s(scroll)
+                # A cone too close after the strip cannot be jumped without clipping it (see _jump_after_strip);
+                # it then needs a lane beside to escape into.
+                if here or (short and (key <= enter - params.jump_rise_s / 2 + 1e-9 or self._dodge_after(lane, key))):
+                    return jumps
                 if enter < key + params.leave_lane_s + params.plan_margin_s or not self._dodge_after(lane, key):
                     return None
                 return jumps
@@ -2168,25 +2215,55 @@ class StrategyAdvisor:
         jump = self._last_jump_at
         km = None if state is None else state.distance_km
         from_km = self.params.strip_vault_from_km if self.params.strip_trail_only else None
-        if from_km is not None:
-            leg = km is not None and km >= from_km
+        opening_km = self.params.strip_vault_opening_km if self.params.strip_trail_only else None
+        opening = (
+            opening_km is not None and km is not None and km <= opening_km
+            and self._opening_vaults < self.params.strip_vault_opening_count
+        )
+        windowed = from_km is not None or opening_km is not None
+        strip_clear = self.params.strip_vault_strip_clear_s if windowed else None
+        if windowed:
+            leg = km is not None and (opening or (from_km is not None and km >= from_km))
+            if not leg:
+                return
+            self._count_vault_check("considered")
             # A vault steers away from a strip in sight, and a missed strip ends the run.
-            if any(
+            if strip_clear is None and any(
                 lane.strip_gap is not None and (index != home or now + time_to(lane.strip_gap, view.scroll_px_s) > jump)
                 for index, lane in enumerate(view.lanes)
             ):
+                self._count_vault_check("strip in sight")
                 return
         else:
             leg = km is not None and (km < 1239 or self._auto_trail_on(state))
         if (
-            state is None or state.run_time_s is None or state.run_time_s < 14.0
+            state is None or state.run_time_s is None or (state.run_time_s < 14.0 and not opening)
             or not leg
             or jump is None or clear_at is None or clear_at > jump + self.params.input_latency_s
         ):
+            self._count_vault_check("jump timing")
             return
         reach = jump + self.params.auto_vault_gap_s + self.params.input_latency_s
         land = jump + self._air_s()
-        low = land - self.params.land_clear_s
+        land_clear = self.params.land_clear_s
+        enter_slack = 0.0
+        earliest = -math.inf
+        if windowed:
+            enter_slack = self.params.strip_vault_enter_slack_s
+            if self.params.strip_vault_land_clear_s is not None:
+                land_clear = self.params.strip_vault_land_clear_s
+            if self.params.strip_vault_min_lead_s is not None:
+                earliest = jump + self.params.strip_vault_min_lead_s
+        low = land - land_clear
+        if strip_clear is not None and any(
+            lane.strip_gap is not None
+            and (index != home or now + time_to(lane.strip_gap, view.scroll_px_s) > jump)
+            and now + time_to(lane.strip_gap, view.scroll_px_s) <= land + strip_clear
+            for index, lane in enumerate(view.lanes)
+        ):
+            self._count_vault_check("strip too close")
+            return
+        reason = "no rival beside"
         for rival in (home - 1, home + 1):
             if not 0 <= rival < len(view.lanes):
                 continue
@@ -2194,11 +2271,45 @@ class StrategyAdvisor:
             if lane.strip_here >= self.params.strip_hold_level or (
                 lane.strip_gap is not None and now + time_to(lane.strip_gap, view.scroll_px_s) <= land
             ):
+                reason = "strip on rival lane"
                 continue
-            if not any(enter <= reach < leave <= low for enter, leave in self.obstacles.rivals(rival)):
+            target_window = next(
+                (
+                    (enter, leave)
+                    for enter, leave in self.obstacles.rivals(rival)
+                    if earliest <= enter <= reach + enter_slack and reach < leave
+                ),
+                None,
+            )
+            if target_window is None:
                 continue
-            if self.obstacles.blocked(rival, low, land + self.params.plan_margin_s):
+            beyond = None
+            if target_window[1] > low:
+                # The manual opening vault crosses the rival's lane twice in the air and lands one lane beyond it.
+                beyond = rival + (rival - home)
+                second_reach = jump + 2 * self.params.auto_vault_gap_s + self.params.input_latency_s
+                if (
+                    not opening
+                    or not 0 <= beyond < len(view.lanes)
+                    or second_reach + self.params.lane_change_s > low
+                ):
+                    reason = "rival lane blocked at landing"
+                    continue
+                if self.obstacles.blocked(beyond, low, land + self.params.plan_margin_s):
+                    reason = "exit lane blocked at landing"
+                    continue
+            elif self.obstacles.blocked(rival, low, land + self.params.plan_margin_s):
+                reason = "rival lane blocked at landing"
                 continue
+            pair = self.params.strip_vault_pair_gap_s if not opening else None
+            if pair is not None and not any(
+                land < enter <= low + pair for enter, _ in self.obstacles.rivals(rival)
+            ):
+                reason = "no rival pair"
+                continue
+            self._count_vault_check("sent")
+            if opening:
+                self._opening_vaults += 1
             outward = MOVE_UP if rival < home else MOVE_DOWN
             self.fast_actions = (outward,)
             self.fast_gap_s = self.params.auto_vault_gap_s
@@ -2206,6 +2317,14 @@ class StrategyAdvisor:
             self._last_direction = rival - home
             self._pending = (rival, self._last_move_at)
             self.note = f"single post-strip vault {rival}"
+            if beyond is not None:
+                self.fast_actions = (outward, outward)
+                self.fast_jump_gap_s = self.params.auto_vault_gap_s
+                self._last_key_at = self._last_move_at = jump + 2 * self.params.auto_vault_gap_s
+                self._last_direction = rival - home
+                self._pending = (beyond, self._last_move_at)
+                self.note = f"post-strip vault beyond rival lane {beyond}"
+                return
             back = jump + 2 * self.fast_gap_s
             back_reach = back + self.params.input_latency_s
             home_strip = view.lanes[home].strip_gap
@@ -2214,7 +2333,8 @@ class StrategyAdvisor:
             home_arrival = land + self.obstacles.next_arrival(home, land)
             target_arrival = land + self.obstacles.next_arrival(rival, land)
             if (
-                home_arrival > target_arrival + 1e-9
+                pair is None
+                and home_arrival > target_arrival + 1e-9
                 and home_arrival >= ready
                 and back_reach + self.params.lane_change_s <= low
                 and not (jump + self.params.input_latency_s < strip_arrival <= land)
@@ -2227,6 +2347,10 @@ class StrategyAdvisor:
                 self._pending = (home, back)
                 self.note = f"post-strip vault return {home} via {rival}"
             return
+        self._count_vault_check(reason)
+
+    def _count_vault_check(self, reason: str) -> None:
+        self.vault_checks[reason] = self.vault_checks.get(reason, 0) + 1
 
     def _auto_trail_on(self, state: HudState | None) -> bool:
         params = self.params
@@ -2247,7 +2371,11 @@ class StrategyAdvisor:
         lane = view.lanes[current]
         if not (in_trail(view, state, params) or max(lane.trail, lane.trail_here) >= params.trail_hold_level):
             return None
-        if lane.strip_here >= params.strip_hold_level or any(item.strip_gap is not None for item in view.lanes):
+        # Strips and trails only: a strip in sight is no bar if it comes strip_vault_strip_clear_s after landing.
+        strip_clear = params.strip_vault_strip_clear_s if params.strip_trail_only else None
+        if lane.strip_here >= params.strip_hold_level or (
+            strip_clear is None and any(item.strip_gap is not None for item in view.lanes)
+        ):
             return None
         rivals = [(enter, leave) for enter, leave in self.obstacles.rivals(current) if enter > now]
         if not rivals:
@@ -2278,6 +2406,11 @@ class StrategyAdvisor:
             self.note = "auto trail: drafting"
             return STAY
         land = jump + self._air_s()
+        if strip_clear is not None and any(
+            item.strip_gap is not None and now + time_to(item.strip_gap, view.scroll_px_s) <= land + strip_clear
+            for item in view.lanes
+        ):
+            return None
         key = jump + params.auto_vault_gap_s + latency
         blocked = tuple(index for index, item in enumerate(view.lanes) if item.obstacle_here > 0)
         later = [self.obstacles.next_arrival(index, land) for index in range(len(view.lanes))]
@@ -2608,7 +2741,16 @@ class StrategyAdvisor:
             timed = self._vault_timed_jump(current, lead, latest, now, wait, step_s)
             if timed is not None:
                 return timed
-            return self._jump(now, wait) if self._jump_now(lead, latest, step_s) else STAY
+            if self._jump_now(lead, latest, step_s):
+                return self._jump(now, wait)
+            # A game hitch can make the next look come too late: send a key due soon from this look, delayed
+            # within it to reach the game in the middle of the window.
+            commit = params.strip_jump_commit_s
+            delay = lead - (params.jump_rise_s + latest) / 2
+            if commit is None or not 0.0 < delay < commit:
+                return STAY
+            self.press_delay_s = wait + delay
+            return self._jump(now, self.press_delay_s)
         if lead <= params.lane_change_s + params.late_dodge_margin_s + step_s:
             # Squeeze into a lane only to jump what comes next there: a rival car in it cannot be jumped, and the
             # jump key cannot follow the lane key until the key cooldown has passed, or with cornered_exit and a rival
@@ -3244,6 +3386,7 @@ class StrategyAdvisor:
         before_s: float | None = None,
         emergency: bool = False,
         lane: int | None = None,
+        commit: bool = True,
     ) -> int:
         """Jump the obstacle after a strip at the last safe moment, but not before the strip has passed the car.
         The obstacle is in `lane`, the car's lane by default.
@@ -3252,8 +3395,8 @@ class StrategyAdvisor:
         passed by then (`clear_at`). If full pickup leaves less than min_jump_lead_s, attempt the jump at clearance
         provided at least half the rise time remains; it may still be too late to clear the cone. The window is
         often shorter than a step, so the key is timed within the step through `press_delay_s`; with
-        strip_jump_commit_s, also a key due up to that long after this look's earliest, rather than waiting for
-        a look that may come late. An impossible window returns STAY rather than clipping the strip.
+        strip_jump_commit_s (and `commit`), also a key due up to that long after this look's earliest, rather than
+        waiting for a look that may come late. An impossible window returns STAY rather than clipping the strip.
         """
         params = self.params
         if lead < params.jump_rise_s / 2:
@@ -3273,7 +3416,7 @@ class StrategyAdvisor:
             if target > lead - params.jump_rise_s / 2 + 1e-9:
                 self.note = "strip hold: jump blocked"
                 return STAY
-        commit = params.strip_jump_commit_s
+        commit = params.strip_jump_commit_s if commit else None
         if target >= 1.5 * step_s and (commit is None or target >= commit):
             return STAY  # a later look still makes it
         self.press_delay_s = wait + max(0.0, target)
@@ -3570,11 +3713,18 @@ class StrategyAdvisor:
         self._strip_jump_due = after
         if not math.isfinite(after) or after in long_fronts:
             return STAY  # nothing after the strip to jump, or a rival car too long to jump
-        action = self._jump_after_strip(after - press, now, wait, step_s, end + clear, lane=strip_lane)
+        # Committed ahead only from the strip's lane: from another, the key into it (and anything in the car's own
+        # lane meanwhile) must still be free to go at the next look.
+        action = self._jump_after_strip(
+            after - press, now, wait, step_s, end + clear, lane=strip_lane, commit=strip_lane == current
+        )
         if action == JUMP:
             self.note = "strip lane: post-strip jump"
         else:
             self.press_delay_s = 0.0
+            if self.note == "strip hold: jump blocked":
+                # No jump there can clear that obstacle: holding the car's own jumps for it only adds a hit here.
+                self._strip_jump_due = math.inf
         return action
 
     def _strip_jump_clash(self, now: float) -> bool:

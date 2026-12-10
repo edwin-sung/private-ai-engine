@@ -31,6 +31,7 @@ from strategy import (
     classify_cells,
     detect_dividers,
     lane_bands,
+    time_to,
 )
 from vision_utils import HudState
 
@@ -240,6 +241,46 @@ class DividerTests(unittest.TestCase):
         self.assertIsNone(detect_dividers(close, row_samples=100))
 
 
+class LargerViewGeometryTests(unittest.TestCase):
+    def tearDown(self):
+        config.use_view(larger=False)
+
+    def columns(self):
+        from strategy import _columns
+
+        width = config.LANE_CAPTURE_SIZE[0]
+        player = tuple(_columns(x, width) for x in config.PLAYER_ZONE_X)
+        edges = tuple(_columns(x, width) for x in config.LOOKAHEAD_EDGES)
+        return width, player, edges, _columns(config.TEXT_CLEAR_X, width), config.WARNING_TEXT_MAX_COL
+
+    def test_larger_view_keeps_the_car_columns_and_road_per_column_and_widens_the_lookahead(self):
+        width, player, edges, text_clear, warning_col = self.columns()
+        config.use_view(larger=True)
+        wide, wide_player, wide_edges, wide_text_clear, wide_warning_col = self.columns()
+
+        self.assertEqual(config.VIEWPORT, None)
+        for compact, larger in zip(player + edges[:-1] + (text_clear, warning_col),
+                                   wide_player + wide_edges[:-1] + (wide_text_clear, wide_warning_col)):
+            self.assertLessEqual(abs(compact - larger), 1)
+        self.assertEqual(wide_edges[-1], wide)
+        # Larger view shows about 2027 world units of road to compact's 1374: 1.5x the columns at the same scale.
+        self.assertGreater(wide, width * 1.5)
+
+    def test_larger_view_scans_no_more_background_pixels_for_dividers_than_compact(self):
+        compact = (1374 // config.DIVIDER_SAMPLE_STRIDE) * 396
+        config.use_view(larger=True)
+
+        self.assertLessEqual((2534 // config.DIVIDER_SAMPLE_STRIDE) * 991, compact)
+
+    def test_compact_view_is_restored(self):
+        before = self.columns()
+        config.use_view(larger=True)
+        config.use_view(larger=False)
+
+        self.assertEqual(self.columns(), before)
+        self.assertEqual(config.VIEWPORT, {"width": 1440, "height": 900})
+
+
 class LaneViewTests(unittest.TestCase):
     def capture(self):
         rgba = np.zeros((CAPTURE_HEIGHT, CAPTURE_WIDTH, 4), dtype=np.uint8)
@@ -369,6 +410,18 @@ class ObstacleTrackerTests(unittest.TestCase):
         self.assertAlmostEqual(tracker.closing_speed(1), 100.0)
         self.assertAlmostEqual(tracker.until(1, now), 0.85)
         self.assertEqual(tracker.closing_speed(0), GAME_SCROLL)
+
+    def test_does_not_split_a_cone_crawling_closer_at_the_start_of_the_race_into_two(self):
+        # Run 125747Z: before the road speed was measured (140 px/s taken), a cone crept 1 px a look; when the
+        # speed then read 8 px/s, a 2 px step was over twice that and the cone was handed off as passing at a
+        # quarter of the road's speed, blocking its lane, and the first strip in it, for 4 s.
+        tracker = ObstacleTracker()
+        now = 1.0
+        for gap, scroll in [(39, 140), (38, 140), (38, 140), (37, 140), (35, 8), (33, 8), (31, 8)]:
+            tracker.update(view([CLEAR, lane(gap=gap, length=6.0), CLEAR], scroll=scroll), now)
+            now += 0.12
+
+        self.assertEqual(len(tracker.windows(1)), 1)
 
     def test_keeps_an_obstacle_that_disappears_beside_the_car_until_it_has_passed(self):
         tracker = ObstacleTracker()
@@ -519,6 +572,23 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual(StrategyAdvisor().act(boxed(70), None, now=1.0), STAY)  # would land on it
         self.assertEqual(StrategyAdvisor().act(boxed(10), None, now=1.0), STAY)  # too late to leave the ground
         self.assertEqual(StrategyAdvisor().act(boxed(70, scroll=300.0), None, now=1.0), JUMP)
+
+    def test_times_a_boxed_in_jump_from_this_look_within_strip_jump_commit_s_rather_than_waiting(self):
+        # Run 120942Z at 902 km: waiting for a look nearer the middle of the window, the next one came 0.35 s on.
+        def boxed(gap):
+            return view([lane(obstacle=(1.0, 0.0, 0.0), gap=gap, length=10)] * 3, scroll=GAME_SCROLL)
+
+        self.assertEqual(StrategyAdvisor().act(boxed(51), None, now=1.0), STAY)
+        advisor = StrategyAdvisor(AdvisorParams(strip_jump_commit_s=0.3))
+        self.assertEqual(advisor.act(boxed(51), None, now=1.0), JUMP)
+        first = advisor.press_delay_s
+        self.assertGreater(first, 0.0)
+        # Ten pixels further off, the key goes out ten pixels' time later, to reach the game at the same point.
+        advisor = StrategyAdvisor(AdvisorParams(strip_jump_commit_s=0.3))
+        self.assertEqual(advisor.act(boxed(61), None, now=1.0), JUMP)
+        self.assertAlmostEqual(advisor.press_delay_s - first, 10 / GAME_SCROLL, places=3)
+        # Due more than strip_jump_commit_s after this look: a later look sends it.
+        self.assertEqual(StrategyAdvisor(AdvisorParams(strip_jump_commit_s=0.3)).act(boxed(90), None, now=1.0), STAY)
 
     def test_jumps_later_at_top_speed_where_the_car_lands_sooner(self):
         # A jump lands 0.58 s after its key at 400 km/h but 0.54 s after it at 436 km/h, where 022359Z came down
@@ -714,6 +784,19 @@ class AdvisorTests(unittest.TestCase):
         second = [CLEAR, lane(obstacle=(1.0, 0.0, 0.0), gap=40), lane(obstacle=(1.0, 0.0, 0.0), gap=60)]
         self.assertEqual(advisor.act(view(second, scroll=GAME_SCROLL), HudState(run_time_s=50.125), now=1.9), JUMP)
 
+    def test_plans_by_the_game_through_a_short_pause_of_the_game(self):
+        # The game pauses about 0.16 s at about 901 km in most runs (manual runs of 10 Dec 2026): a cone 50 px off
+        # at the last look has moved on only as far as the run time has, so its jump is not yet due.
+        def cone(gap):
+            return [CLEAR, lane(obstacle=(1.0, 0.0, 0.0), gap=gap, length=7), lane(obstacle=(1.0, 0.0, 0.0), gap=200)]
+
+        looks = [(1.0 + 0.13 * k, 50.0 + 0.13 * k) for k in range(4)]
+        paused = StrategyAdvisor()
+        for now, run in looks:
+            paused.act(view(cone(150), scroll=GAME_SCROLL), HudState(run_time_s=run), now=now)
+        now, run = looks[-1][0] + 0.13 + 0.16, looks[-1][1] + 0.13
+        self.assertAlmostEqual(paused._game_clock(HudState(run_time_s=run), now), now - 0.16, delta=0.02)
+
     def test_rides_a_strip_to_its_end_and_jumps_what_follows_at_the_last_safe_moment(self):
         def riding(gap):
             return [lane(strip=(0.0, 1.0, 1.0)), lane(strip_here=1.0, obstacle=(1.0, 0.0, 0.0), gap=gap), CLEAR]
@@ -747,6 +830,22 @@ class AdvisorTests(unittest.TestCase):
         advisor = StrategyAdvisor()
         self.assertEqual(advisor.act(riding(30, 41), None, now=1.0), MOVE_UP)
         self.assertIsNone(advisor._last_jump_at)
+
+    def test_dodges_a_cone_chain_after_a_strip_only_once_the_strip_has_passed_if_there_is_time(self):
+        # Run 132025Z: a cone 39 px after the strip with more behind it cannot be jumped, and the dodge was sent with
+        # 4 px of the strip left, clipping it. The car is out of its lane leave_lane_s after the key, so the key can
+        # wait for the end of the strip when strip_exit_margin_s still remains before the cone.
+        def riding(gap):
+            here = lane(strip_here=1.0, strip_gap=1, strip_length=10, obstacle=(1.0, 0.0, 0.0), gap=gap, length=7,
+                        behind=((gap + 55.0, 7.0),))
+            return view([CLEAR, here, CLEAR], scroll=176.0)
+
+        advisor = StrategyAdvisor()
+        params = advisor.params
+        self.assertIn(advisor.act(riding(55), None, now=1.0), (MOVE_UP, MOVE_DOWN))
+        reach = 1.0 + advisor.press_delay_s + params.input_latency_s
+        self.assertGreaterEqual(reach, advisor._strip_clear_at(1, 1.04, 1.04) - 1e-9)
+        self.assertLessEqual(reach + params.leave_lane_s + params.strip_exit_margin_s, 1.0 + 55 / 176)
 
     def test_early_post_strip_jump_follows_estimated_full_clearance(self):
         advisor = StrategyAdvisor(AdvisorParams(
@@ -864,6 +963,18 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual(advisor.act(view([blocked, here, blocked], scroll=176.0), None, now=1.0), STAY)
         self.assertIsNone(advisor._last_jump_at)
 
+    def test_a_strip_is_not_rideable_when_the_cone_after_it_comes_too_soon_to_jump(self):
+        # Runs 082322Z/083202Z: moved onto a strip whose cone followed its end too closely, then "jump blocked" and a hit.
+        advisor = StrategyAdvisor(AdvisorParams())
+        params = advisor.params
+        ends = 2.0
+        key = ends + advisor._strip_clear_s(176.0)
+        with mock.patch.object(advisor, "_dodge_after", return_value=False):
+            for enter, expected in ((key + params.jump_rise_s / 2 - 0.02, None), (key + params.jump_rise_s, 0)):
+                with self.subTest(enter=enter):
+                    windows = [(enter, enter + 0.02)]
+                    self.assertEqual(advisor._rideable(0, windows, 1.0, 1.0, 1.5, ends, 176.0), expected)
+
     def test_never_jumps_from_a_strip_even_when_a_hit_cannot_be_avoided(self):
         for known_end in (False, True):
             with self.subTest(known_end=known_end):
@@ -913,6 +1024,46 @@ class AdvisorTests(unittest.TestCase):
                 )
                 action = advisor.act(view([CLEAR, here, CLEAR], scroll=197.0), None, now=1.0)
                 self.assertEqual(action == JUMP, remaining >= params.jump_rise_s / 2)
+
+    def test_dodges_into_a_free_lane_when_the_jump_after_a_strip_is_blocked(self):
+        # Run 120229Z: a strip ending too close to its cone blocked the jump; lane 2 was free, yet the car stayed.
+        params = AdvisorParams(
+            steady_lanes=True, manual_vault=True, strip_jump_commit_s=0.3, early_post_strip_jump=True,
+        )
+        advisor = StrategyAdvisor(params)
+        gap = 18 + 197 * (params.strip_clear_s + params.jump_rise_s / 2 + 0.003)
+        here = lane(strip_here=1.0, strip_gap=2, strip_length=16, obstacle=(1.0, 0.0, 0.0), gap=gap, length=7)
+        action = advisor.act(view([CLEAR, here, CLEAR], scroll=197.0), None, now=1.0)
+        self.assertEqual(advisor.note, "strip hold: jump blocked, escape")
+        self.assertIn(action, (MOVE_UP, MOVE_DOWN))
+
+    def test_never_commits_a_strip_lane_jump_ahead_while_the_car_is_still_outside_that_lane(self):
+        # Runs 124912Z and 13 more of 10 Dec 2026: a strip-lane jump committed 0.56 s ahead from the lane before the
+        # strip's left the car blind and keyless in that lane until it hit the cone there.
+        params = AdvisorParams(
+            steady_lanes=True, strip_trail_only=True, vault=False, early_post_strip_jump=True,
+            strip_jump_commit_s=0.3,
+        )
+        advisor = StrategyAdvisor(params)
+        scroll = 193.0
+        end = 0.17 * scroll
+        strip = lane(strip_gap=end - 15, strip_length=15, obstacle=(1.0, 0.0, 0.0), gap=end + 0.2 * scroll, length=7)
+        action = advisor.act(view([CLEAR, CLEAR, strip], scroll=scroll), None, now=1.0)
+        self.assertNotEqual(action, JUMP)
+        self.assertIsNone(advisor._last_jump_at)
+
+    def test_a_blocked_strip_lane_jump_does_not_hold_the_jump_over_the_cars_own_cone(self):
+        # Run 125753Z: the strip's cone in the next lane followed too closely to jump, yet it held the car's own jump.
+        params = AdvisorParams(steady_lanes=True, strip_trail_only=True, vault=False, early_post_strip_jump=True)
+        advisor = StrategyAdvisor(params)
+        scroll = 184.0
+        rival = lane(gap=30, length=28)
+        cone = lane(obstacle=(1.0, 0.0, 0.0), gap=0.15 * scroll, length=7)
+        tail = advisor._strip_clear_s(scroll) + 0.02
+        strip = lane(strip_gap=60, strip_length=17, obstacle=(1.0, 0.0, 0.0), gap=77 + tail * scroll, length=6)
+        action = advisor.act(view([rival, cone, strip], scroll=scroll), None, now=1.0)
+        self.assertNotEqual(advisor.note, "strip lane: jump held")
+        self.assertEqual(action, JUMP)
 
     def test_times_a_jump_off_a_strip_due_within_strip_jump_commit_s_from_this_look_rather_than_waiting(self):
         # Runs 055808Z and 060015Z: the look after such a wait came off a stale frame 0.2 s late, too late for the cone.
@@ -3508,6 +3659,101 @@ class VaultTests(unittest.TestCase):
                     advisor._single_post_strip_vault(road, self.hud(run_time_s=95.0, distance_km=km), 1, 1.1, clear_at=1.1)
                 self.assertEqual(advisor.fast_actions, expected)
 
+    def test_strip_vault_opening_km_vaults_the_opening_post_strip_jumps_before_14_s(self):
+        # The manual runs of 10 Dec 2026 vaulted the post-strip jumps at about 1, 3 and 25-27 km (6.7-17.3 s).
+        road = view([CLEAR] * 3, player=1, scroll=GAME_SCROLL)
+        for opening, km, run_time, expected in (
+            (30.0, 1, 6.7, (MOVE_UP,)),
+            (30.0, 26, 17.3, (MOVE_UP,)),
+            (30.0, 45, 18.6, ()),
+            (None, 3, 11.5, ()),
+        ):
+            with self.subTest(opening=opening, km=km):
+                advisor = StrategyAdvisor(AdvisorParams(
+                    strip_trail_only=True, steady_lanes=True, strip_vault_opening_km=opening,
+                ))
+                advisor._last_pickup, advisor._last_jump_at, advisor._kmh = (1, 1.0), 1.1, 418.0
+                with (
+                    mock.patch.object(advisor.obstacles, "rivals", side_effect=lambda i: [(1.15, 1.4)] if i == 0 else []),
+                    mock.patch.object(advisor.obstacles, "blocked", return_value=False),
+                ):
+                    advisor._single_post_strip_vault(
+                        road, self.hud(run_time_s=run_time, distance_km=km), 1, 1.1, clear_at=1.1
+                    )
+                self.assertEqual(advisor.fast_actions, expected)
+
+    def test_strip_vault_opening_km_stops_after_the_first_three_opening_vaults(self):
+        road = view([CLEAR] * 3, player=1, scroll=GAME_SCROLL)
+        advisor = StrategyAdvisor(AdvisorParams(strip_trail_only=True, steady_lanes=True, strip_vault_opening_km=30.0))
+        sent = []
+        for _ in range(4):
+            advisor.fast_actions = ()
+            advisor._last_pickup, advisor._last_jump_at, advisor._kmh = (1, 1.0), 1.1, 418.0
+            with (
+                mock.patch.object(advisor.obstacles, "rivals", side_effect=lambda i: [(1.15, 1.4)] if i == 0 else []),
+                mock.patch.object(advisor.obstacles, "blocked", return_value=False),
+            ):
+                advisor._single_post_strip_vault(road, self.hud(run_time_s=8.0, distance_km=3), 1, 1.1, clear_at=1.1)
+            sent.append(advisor.fast_actions)
+        self.assertEqual(sent, [(MOVE_UP,)] * 3 + [()])
+
+    def test_strip_vault_pair_gap_vaults_into_a_rival_pair_lane_only_and_stays_there(self):
+        # From the ferry on, the manual runs vaulted the rear car of a pair off a strip and drafted the front car.
+        road = view([CLEAR] * 3, player=1, scroll=GAME_SCROLL)
+        for rivals, expected in (([(1.15, 1.4), (2.4, 2.65)], (MOVE_UP,)), ([(1.15, 1.4)], ())):
+            with self.subTest(rivals=len(rivals)):
+                advisor = StrategyAdvisor(AdvisorParams(
+                    strip_trail_only=True, steady_lanes=True, strip_vault_from_km=1240.0, strip_vault_pair_gap_s=1.6,
+                ))
+                advisor._last_pickup, advisor._last_jump_at, advisor._kmh = (1, 1.0), 1.1, 418.0
+                with (
+                    mock.patch.object(advisor.obstacles, "rivals", side_effect=lambda i: rivals if i == 0 else []),
+                    mock.patch.object(advisor.obstacles, "blocked", return_value=False),
+                    mock.patch.object(advisor.obstacles, "next_arrival", side_effect=lambda i, t: 0.1 if i == 0 else 9.0),
+                    mock.patch.object(advisor, "_vault_safe", return_value=True),
+                ):
+                    advisor._single_post_strip_vault(road, self.hud(run_time_s=95.0, distance_km=1300), 1, 1.1, clear_at=1.1)
+                self.assertEqual(advisor.fast_actions, expected)
+
+    def test_strip_trail_only_drafts_between_a_pair_and_jumps_out_over_the_front_car(self):
+        params = AdvisorParams(
+            strip_trail_only=True, steady_lanes=True, auto_double_trail=True, strip_vault_strip_clear_s=0.1,
+        )
+        rival = 1.0 + params.input_latency_s + params.jump_rise_s + params.auto_trail_jump_lead_s + 0.01
+        clears = rival + params.jump_rise_s + PLAYER_LENGTH_PX / 200
+        for strip_gap, expected in ((None, JUMP), (400, JUMP), (30, None)):
+            with self.subTest(strip_gap=strip_gap):
+                strip = CLEAR if strip_gap is None else lane(strip_gap=strip_gap, strip_length=14)
+                road = view([CLEAR, lane(trail=1, trail_here=1), strip], player=1, scroll=GAME_SCROLL)
+                advisor = StrategyAdvisor(params)
+                advisor._kmh, advisor._current_lane = 418.0, 1
+                with (
+                    mock.patch.object(advisor.obstacles, "rivals", side_effect=lambda i: [(rival, clears)] if i == 1 else []),
+                    mock.patch.object(advisor.obstacles, "windows", side_effect=lambda i: [(rival, clears)] if i == 1 else []),
+                    mock.patch.object(advisor.obstacles, "closing_speed", return_value=200),
+                    mock.patch.object(advisor.obstacles, "blocked", side_effect=lambda i, s, e: i == 2),
+                ):
+                    action = advisor._auto_trail_jump(road, self.hud(distance_km=1300, drafting=True), 1, 1.0, 0.125)
+                self.assertEqual(action, expected)
+                if expected == JUMP:
+                    self.assertEqual(advisor.fast_actions, (MOVE_UP,))
+
+    def test_strip_trail_only_runs_the_auto_trail_jump_with_auto_double_trail(self):
+        road = view([CLEAR, lane(trail=1, trail_here=1), CLEAR], player=1, scroll=GAME_SCROLL)
+        advisor = StrategyAdvisor(AdvisorParams(strip_trail_only=True, steady_lanes=True, auto_double_trail=True))
+        with mock.patch.object(advisor, "_auto_trail_jump", return_value=JUMP) as auto:
+            self.assertEqual(advisor.act(road, self.hud(run_time_s=95.0, distance_km=1300, drafting=True), 1.0), JUMP)
+        auto.assert_called_once()
+
+    def test_strip_trail_only_considers_an_opening_vault_without_second_leg_vaults(self):
+        strip = lane(strip_here=1, strip_gap=1, strip_length=14, gap=55, length=7)
+        road = view([CLEAR, strip, CLEAR], player=1, scroll=176.0)
+        advisor = StrategyAdvisor(AdvisorParams(strip_trail_only=True, steady_lanes=True, strip_vault_opening_km=30.0))
+        advisor._last_pickup = (1, 0.95)
+        with mock.patch.object(advisor, "_single_post_strip_vault") as vault:
+            self.assertEqual(advisor.act(road, self.hud(run_time_s=11.5, distance_km=3), now=1.0), JUMP)
+        vault.assert_called_once()
+
     def test_strip_vault_from_km_never_vaults_with_another_strip_in_sight(self):
         strip = lane(strip=(0, 0, 1), strip_gap=200, strip_length=17)
         for lanes in ([CLEAR, CLEAR, strip], [strip, CLEAR, CLEAR]):
@@ -3523,6 +3769,111 @@ class VaultTests(unittest.TestCase):
                 ):
                     advisor._single_post_strip_vault(road, self.hud(run_time_s=95.0, distance_km=1300), 1, 1.1, clear_at=1.1)
                 self.assertEqual(advisor.fast_actions, ())
+
+    def test_strip_vault_strip_clear_allows_a_strip_in_sight_only_beyond_the_clearance(self):
+        strip = lane(strip=(0, 0, 1), strip_gap=200, strip_length=17)
+        arrival = 1.1 + time_to(200, GAME_SCROLL)
+        for clear_s, expected in ((0.0, (MOVE_UP,)), (5.0, ())):
+            with self.subTest(clear_s=clear_s):
+                advisor = StrategyAdvisor(AdvisorParams(
+                    strip_trail_only=True, steady_lanes=True, strip_vault_from_km=1240.0,
+                    strip_vault_strip_clear_s=clear_s,
+                ))
+                advisor._last_pickup, advisor._last_jump_at, advisor._kmh = (1, 1.0), 1.1, 418.0
+                self.assertGreater(arrival, 1.1 + advisor._air_s())
+                road = view([CLEAR, CLEAR, strip], player=1, scroll=GAME_SCROLL)
+                with (
+                    mock.patch.object(advisor.obstacles, "rivals", side_effect=lambda i: [(1.15, 1.4)] if i == 0 else []),
+                    mock.patch.object(advisor.obstacles, "blocked", return_value=False),
+                ):
+                    advisor._single_post_strip_vault(road, self.hud(run_time_s=95.0, distance_km=1300), 1, 1.1, clear_at=1.1)
+                self.assertEqual(advisor.fast_actions, expected)
+                self.assertEqual(advisor.vault_checks.get("sent", 0), len(expected))
+
+    def test_strip_vault_enter_slack_accepts_a_rival_arriving_after_the_arrow(self):
+        for slack, expected in ((0.0, ()), (0.1, (MOVE_UP,))):
+            with self.subTest(slack=slack):
+                advisor = StrategyAdvisor(AdvisorParams(
+                    strip_trail_only=True, steady_lanes=True, strip_vault_from_km=1240.0,
+                    strip_vault_enter_slack_s=slack,
+                ))
+                advisor._last_pickup, advisor._last_jump_at, advisor._kmh = (1, 1.0), 1.1, 418.0
+                reach = 1.1 + advisor.params.auto_vault_gap_s + advisor.params.input_latency_s
+                road = view([CLEAR] * 3, player=1, scroll=GAME_SCROLL)
+                with (
+                    mock.patch.object(
+                        advisor.obstacles, "rivals", side_effect=lambda i: [(reach + 0.05, 1.4)] if i == 0 else []
+                    ),
+                    mock.patch.object(advisor.obstacles, "blocked", return_value=False),
+                ):
+                    advisor._single_post_strip_vault(road, self.hud(run_time_s=95.0, distance_km=1300), 1, 1.1, clear_at=1.1)
+                self.assertEqual(advisor.fast_actions, expected)
+                if not expected:
+                    self.assertEqual(advisor.vault_checks.get("no rival beside"), 1)
+
+    def test_strip_vault_min_lead_vaults_only_a_rival_still_ahead_at_the_jump(self):
+        for enter, expected in ((1.05, ()), (1.12, (MOVE_UP,))):
+            with self.subTest(enter=enter):
+                advisor = StrategyAdvisor(AdvisorParams(
+                    strip_trail_only=True, steady_lanes=True, strip_vault_from_km=1240.0,
+                    strip_vault_enter_slack_s=0.2, strip_vault_min_lead_s=0.01,
+                ))
+                advisor._last_pickup, advisor._last_jump_at, advisor._kmh = (1, 1.0), 1.1, 418.0
+                road = view([CLEAR] * 3, player=1, scroll=GAME_SCROLL)
+                with (
+                    mock.patch.object(advisor.obstacles, "rivals", side_effect=lambda i: [(enter, 1.4)] if i == 0 else []),
+                    mock.patch.object(advisor.obstacles, "blocked", return_value=False),
+                ):
+                    advisor._single_post_strip_vault(road, self.hud(run_time_s=95.0, distance_km=1300), 1, 1.1, clear_at=1.1)
+                self.assertEqual(advisor.fast_actions, expected)
+
+    def test_opening_vault_can_switch_beyond_a_rival_that_remains_beside_until_landing(self):
+        advisor = StrategyAdvisor(AdvisorParams(
+            strip_trail_only=True,
+            steady_lanes=True,
+            strip_vault_opening_km=30.0,
+            auto_vault_gap_s=0.21,
+            strip_vault_min_lead_s=-0.05,
+        ))
+        advisor._last_pickup, advisor._last_jump_at, advisor._kmh = (2, 1.0), 1.1, 208.0
+        road = view([CLEAR] * 3, player=2, scroll=GAME_SCROLL)
+        rival_window = (1.07, 2.18)  # enters 30 ms before the jump, clears 1.08 s after it
+
+        with (
+            mock.patch.object(advisor.obstacles, "rivals", side_effect=lambda i: [rival_window] if i == 1 else []),
+            mock.patch.object(advisor.obstacles, "blocked", return_value=False),
+        ):
+            advisor._single_post_strip_vault(
+                road, self.hud(run_time_s=6.83, distance_km=1.0), 2, 1.1, clear_at=1.1
+            )
+
+        self.assertEqual(advisor.fast_actions, (MOVE_UP, MOVE_UP))
+        self.assertAlmostEqual(advisor.fast_gap_s, 0.21)
+        self.assertAlmostEqual(advisor.fast_jump_gap_s, 0.21)
+        self.assertEqual(advisor.note, "post-strip vault beyond rival lane 0")
+
+    def test_opening_vault_does_not_switch_beyond_a_blocked_landing_lane(self):
+        advisor = StrategyAdvisor(AdvisorParams(
+            strip_trail_only=True,
+            steady_lanes=True,
+            strip_vault_opening_km=30.0,
+            auto_vault_gap_s=0.21,
+            strip_vault_min_lead_s=-0.05,
+        ))
+        advisor._last_pickup, advisor._last_jump_at, advisor._kmh = (2, 1.0), 1.1, 208.0
+        road = view([CLEAR] * 3, player=2, scroll=GAME_SCROLL)
+        rival_window = (1.07, 2.18)
+
+        with (
+            mock.patch.object(advisor.obstacles, "rivals", side_effect=lambda i: [rival_window] if i == 1 else []),
+            mock.patch.object(advisor.obstacles, "blocked", side_effect=lambda i, *_: i == 0),
+        ):
+            advisor._single_post_strip_vault(
+                road, self.hud(run_time_s=6.83, distance_km=1.0), 2, 1.1, clear_at=1.1
+            )
+
+        self.assertEqual(advisor.fast_actions, ())
+        self.assertEqual(advisor.vault_checks.get("exit lane blocked at landing"), 1)
 
     def test_single_post_strip_vault_uses_configured_gap_for_rival_overlap_and_key(self):
         for gap, expected in ((0.005, (MOVE_UP,)), (0.1, ())):

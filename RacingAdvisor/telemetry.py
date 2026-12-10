@@ -170,6 +170,8 @@ class RunRecorder:
         meta = {
             "reason": reason,
             "canvas_height": canvas_height,
+            # Canvas-width fractions the lane capture covers: (0.24, 1.0) compact, about (0.18, 1.0) in larger view.
+            "lane_capture_x": list(config.LANE_CAPTURE_X),
             "hud": self._hud,
             "requests": self._requests,
             "events": self._events,

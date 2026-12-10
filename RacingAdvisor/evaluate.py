@@ -17,7 +17,7 @@ from playwright.sync_api import Error as PlaywrightError
 
 import config
 from browser_env import LIVE_RUN_NOTICE, BrowserRacingEnv, BrowserSessionError
-from strategy import AdvisorParams, DrivingMetrics, StrategyAdvisor, adapt_advisor_params, bound_advisor_params
+from strategy import JUMP, AdvisorParams, DrivingMetrics, StrategyAdvisor, adapt_advisor_params, bound_advisor_params
 from telemetry import RunRecorder
 
 ALGORITHMS = ("ppo", "dqn")
@@ -50,9 +50,119 @@ LEG2_VAULT_REWARD_TIME_S = 124.5
 LEG2_VAULT_MIN_TRIES = 3
 LEG2_VAULT_EXPLORATION = 2.0
 LEG2_VAULT_LOG = config.LOG_DIR / "leg2-vault-learning.csv"
+VIDEO_DIR = config.LOG_DIR / "videos"
+# --fuzzy-leg2-vault samples each run's vault window from these ranges (ms): the jump-to-arrow gap (arm_ms), how
+# late the rival may arrive beside the car, how early it may enter relative to the jump (negative values allow a
+# rival already beside the player), how long before landing it must have passed, and how soon after landing a strip
+# in sight may arrive. After LEG2_FUZZY_WARMUP runs that vaulted,
+# LEG2_FUZZY_EXPLOIT of the runs sample near one of the LEG2_FUZZY_ELITE best of those (sigma LEG2_FUZZY_SIGMA of
+# each range); the rest stay uniform.
+LEG2_FUZZY_RANGES_MS = {
+    "arm_ms": (30, 140),
+    "enter_slack_ms": (0, 300),
+    "min_lead_ms": (-50, 100),
+    "land_clear_ms": (0, 80),
+    "strip_clear_ms": (0, 500),
+}
+LEG2_FUZZY_WARMUP = 20
+LEG2_FUZZY_ELITE = 5
+LEG2_FUZZY_EXPLOIT = 0.7
+LEG2_FUZZY_SIGMA = 0.15
 LEG2_VAULT_FIELDS = (
     "timestamp", "run", "arm_ms", "outcome", "distance_km", "run_time_s", "reached_leg2", "charge_at_124_5_s",
-    "vaults", "reward",
+    "vaults", "reward", "enter_slack_ms", "land_clear_ms", "strip_clear_ms", "vault_checks", "min_lead_ms",
+)
+# --feed-loop samples each run's jump and lane-change timing (ms, low to high; the defaults sit inside), whether it
+# makes second-leg vaults (on from "vault" 50 up) and their window (LEG2_FUZZY_RANGES_MS), searching near the
+# FEED_ELITE best scored runs FEED_EXPLOIT of the time after FEED_WARMUP runs.
+FEED_RANGES_MS = {
+    # No lower than min_jump_lead_ms, which it caps. Over 257 feed runs of 9-10 Dec 2026, leads of 120 ms or more
+    # ended 42 of 117 runs on a missed strip or strip warning, against 20 of 140 below 120 ms.
+    "strip_jump_lead_ms": (70, 115),
+    # Measured physics stays within 10 ms of its default: over 141 feed runs of 9-10 Dec 2026, runs far (>25 ms)
+    # from the default land_clear, jump_rise and leave_lane reached a median 902, 1050 and 624 km against 1202,
+    # 1198 and 1043 km near it.
+    "min_jump_lead_ms": (70, 90),
+    # Over 255 feed runs of 9-10 Dec 2026 (terciles), strip_clear above 105 ms ended 38% of runs on a strip failure
+    # (median 515 km, 1 hard stop) against 15-20% (median 1,197 km, 17 hard stops) at or below it.
+    "strip_clear_ms": (60, 105),
+    "land_clear_ms": (40, 60),
+    "jump_rise_ms": (90, 110),
+    "strip_late_switch_ms": (0, 160),
+    # A cone in the lane being entered has to clear the car within about 0.05 s of the key (8,472 lane changes, see
+    # AdvisorParams.leave_lane_s); of 36 feed runs of 10 Dec 2026 that reached the ferry with enter_lane above 85 ms,
+    # 27 were hit there entering a lane behind a crate (131858Z), against 25 of 54 at 40-85 ms.
+    "enter_lane_ms": (60, 80),
+    "leave_lane_ms": (20, 40),
+    # Same runs: strip_exit_margin above 100 ms had 34% strip failures, median 449 km and no hard stop, against 18
+    # hard stops at or below it.
+    "strip_exit_margin_ms": (50, 100),
+    "rival_exit_margin_ms": (50, 200),
+    # Vaults off (the owner's order of 10 Dec 2026: obstacles, strips, then trails; vaults last, once races finish).
+    "vault": (0, 49),
+    # Opening vaults on the post-strip jumps up to FEED_OPENING_KM (on from 50 up).
+    "opening_vault": (0, 49),
+    # Trails between strips: the 5 manual runs of 10 Dec 2026 drafted 0.3-0.85 s before nearly every strip and left
+    # the trail 0.50 s before it (median), autoplay 0.06-0.25 s in under half the gaps, leaving 0.62 s before it.
+    "trail_min_ms": (400, 1300),
+    "trail_exit_ms": (500, 1200),
+    "detour_draft_ms": (100, 500),
+    # Same runs: the middle tercile (385-488 ms) had 15% strip failures and a median of 1,195 km, against 24-31% and
+    # 872-902 km either side.
+    "strip_trail_exit_lead_ms": (380, 500),
+    "early_trail_value_pct": (200, 350),
+    # Same runs: reaching two lanes for a trail (50 up) reached a median 598 km with 2 hard stops; one lane (0-22)
+    # 1,196 km with 9.
+    "trail_reach_two": (0, 49),
+    **{f"vault_{name}": bounds for name, bounds in LEG2_FUZZY_RANGES_MS.items()},
+    # The manual runs sent the arrow 0.13-0.26 s after the jump (quartiles of 164 jump-then-arrow pairs; median 0.20 s
+    # in the second leg), beyond the 30-140 ms that the earlier autoplay-only tuning searched.
+    "vault_arm_ms": (30, 350),
+    # From the ferry on, how much earlier (+) or later (-) than one front-car length behind it the car jumps out over
+    # the front car of a pair it drafts (auto_trail_jump_lead_s, default -30 ms).
+    "trail_jump_lead_ms": (-50, 150),
+}
+# Where the warm-up searches: values read off the 5 latest manual runs rather than earlier autoplay runs. Clean
+# sections put the first arrow a median 0.21 s after the jump and the last lane change 0.46 s before a strip; the
+# measured opening rival entered 0.03 s before the jump.
+FEED_MANUAL_PRIOR = {
+    "vault": 0,
+    "opening_vault": 0,
+    "vault_arm_ms": 210,
+    "vault_min_lead_ms": -30,
+    "strip_trail_exit_lead_ms": 460,
+}
+FEED_PARAMS = {
+    "strip_jump_lead_ms": "strip_jump_lead_s",
+    "min_jump_lead_ms": "min_jump_lead_s",
+    "strip_clear_ms": "strip_clear_s",
+    "land_clear_ms": "land_clear_s",
+    "jump_rise_ms": "jump_rise_s",
+    "strip_late_switch_ms": "strip_late_switch_s",
+    "enter_lane_ms": "enter_lane_s",
+    "leave_lane_ms": "leave_lane_s",
+    "strip_exit_margin_ms": "strip_exit_margin_s",
+    "rival_exit_margin_ms": "rival_exit_margin_s",
+    "trail_min_ms": "trail_min_s",
+    "trail_exit_ms": "trail_exit_s",
+    "detour_draft_ms": "detour_draft_s",
+    "strip_trail_exit_lead_ms": "strip_trail_exit_lead_s",
+}
+FEED_WARMUP = 30
+# Opening vaults reach to here: the manual post-strip vaults were at about 1, 3 and 25-27 km.
+FEED_OPENING_KM = 30.0
+# Second-leg vaults go only into a rival pair's lane, the front car coming within this long after the rear car (the
+# manual runs' pairs were about 1.1 s apart), then draft it and jump out over it (auto_double_trail).
+FEED_PAIR_GAP_S = 1.6
+FEED_ELITE = 5
+FEED_EXPLOIT = 0.7
+FEED_SIGMA = 0.15
+# A finish scores above any distance (the route is about 1,480 km), more the sooner it is under 134 s.
+FEED_FINISH_BASE = 1600.0
+FEED_TARGET_S = 134.0
+FEED_LOG = config.LOG_DIR / "feed-learning.csv"
+FEED_FIELDS = (
+    "timestamp", "run", "outcome", "distance_km", "run_time_s", "finished", "score", "vaults", *FEED_RANGES_MS,
 )
 METRIC_FIELDS = ("timestamp", "model", "run", "outcome", "distance_km", *DrivingMetrics().summary())
 ADVISOR_METRICS = (
@@ -98,9 +208,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--algo", choices=ALGORITHMS, default=config.DEFAULT_ALGORITHM)
     parser.add_argument("--headless", action="store_true", help="Hide the browser window.")
     parser.add_argument(
+        "--larger-view",
+        action="store_true",
+        help=(
+            "Maximise the browser and press the game's Larger view, which shows about 50%% more road ahead; the lane "
+            "capture is remapped to keep the car's columns and the road per column. Needs a visible browser."
+        ),
+    )
+    parser.add_argument(
         "--manual-start",
         action="store_true",
         help="Drive the opening manually; press H after landing to hand control to the heuristic advisor.",
+    )
+    parser.add_argument(
+        "--manual-only",
+        action="store_true",
+        help=(
+            "Drive every run yourself: nothing is sent to the game and H never hands over (with --restart-in-page, "
+            "H starts the next run). Your keys are logged with --telemetry; add --record-video to watch them later."
+        ),
     )
     parser.add_argument("--stochastic", action="store_true", help="Sample actions instead of using the best action.")
     parser.add_argument(
@@ -115,6 +241,11 @@ def parse_args() -> argparse.Namespace:
         "--stop-on-hit",
         action="store_true",
         help="Close the browser at a run's first hit and go on to the next run (logged as outcome 'hit').",
+    )
+    parser.add_argument(
+        "--stop-at-last-hit",
+        action="store_true",
+        help="Cut a run off once the next hit would end it (logged as outcome 'last-hit').",
     )
     parser.add_argument(
         "--restart-in-page",
@@ -135,7 +266,8 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Close the browser as soon as the game shows an amber strip warning over the car (\"+2%% - clipped it\", "
             "\"MISSED STRIP / CHAIN LOST\", \"AIRBORNE / CHAIN LOST\") and go on to the next run (logged as outcome "
-            "'strip-warning'). The text is read from the track canvas pixels; a hit's own amber label does not count."
+            "'strip-warning'). The text is read from the track canvas pixels; a hit's own amber label does not count, "
+            "nor does the label of a strip the advisor clips on purpose (a strip emergency jump, instead of a hit)."
         ),
     )
     parser.add_argument(
@@ -180,6 +312,14 @@ def parse_args() -> argparse.Namespace:
         "--telemetry",
         action="store_true",
         help=f"Save per-step captures, HUD readings and request paths for each run under {config.TELEMETRY_DIR}.",
+    )
+    parser.add_argument(
+        "--record-video",
+        action="store_true",
+        help=(
+            f"Record the browser window to a .webm under {VIDEO_DIR} (needs --telemetry) to watch in slow motion "
+            "with `python slowmo.py`. The game itself runs at normal speed."
+        ),
     )
     parser.add_argument("--log", type=Path, default=config.LOG_DIR / "evaluation.csv")
     parser.add_argument("--metrics-log", type=Path, default=config.LOG_DIR / "driving-metrics.csv")
@@ -325,6 +465,29 @@ def parse_args() -> argparse.Namespace:
             "With --leg2-vault, pick each run's jump-to-arrow gap (no vault, 50, 80 or 110 ms) by UCB1 from "
             "logs/leg2-vault-learning.csv, scored by the charge at 124.5 s (0 for a stop in the second leg before "
             "then); every run adds a row."
+        ),
+    )
+    parser.add_argument(
+        "--fuzzy-leg2-vault",
+        action="store_true",
+        help=(
+            "With --leg2-vault, take more risk to find the best vault window: each run samples the jump-to-arrow gap, "
+            "how late the rival may arrive, how soon before landing it must have passed and how close a strip in "
+            "sight may be (logs/leg2-vault-learning.csv), searching near the best vaulting runs once 20 have "
+            "vaulted. Strips in sight no longer rule a vault out on their own."
+        ),
+    )
+    parser.add_argument(
+        "--feed-loop",
+        action="store_true",
+        help=(
+            "With --leg2-vault, a feedback loop "
+            "over runs: each samples its jump and lane-change timing, its trail choices (how close a rival may be to "
+            "join, when to leave, how late before a strip, how much an early trail is worth, one or two lanes "
+            "away), whether it vaults in the second leg and the vault window (logs/feed-learning.csv), scored by the "
+            "distance where the run ended (at its first failure with the --stop-on-* options) plus half the charge "
+            "then plus the charge at 124.5 s, or 1600 plus 10 per "
+            "second under 134 s for a finish, then searches near the best 5 runs 70%% of the time after 30."
         ),
     )
     parser.add_argument(
@@ -564,6 +727,105 @@ def choose_leg2_vault_arm(rows: list[dict[str, str]]) -> int:
     )
 
 
+def choose_leg2_vault_fuzzy(rows: list[dict[str, str]], rng: random.Random) -> dict[str, int]:
+    """A vault window (LEG2_FUZZY_RANGES_MS) for the next run: uniform until LEG2_FUZZY_WARMUP scored runs have
+    vaulted, then near one of the best of those LEG2_FUZZY_EXPLOIT of the time."""
+    scored: list[tuple[float, dict[str, float]]] = []
+    for row in rows:
+        try:
+            point = {name: float(row.get(name) or "") for name in LEG2_FUZZY_RANGES_MS}
+            reward, vaults = float(row.get("reward") or ""), int(float(row.get("vaults") or ""))
+        except ValueError:
+            continue
+        if vaults > 0:
+            scored.append((reward, point))
+    if len(scored) < LEG2_FUZZY_WARMUP or rng.random() >= LEG2_FUZZY_EXPLOIT:
+        return {name: round(rng.uniform(low, high)) for name, (low, high) in LEG2_FUZZY_RANGES_MS.items()}
+    elite = sorted(scored, key=lambda item: item[0], reverse=True)[:LEG2_FUZZY_ELITE]
+    centre = rng.choice(elite)[1]
+    return {
+        name: round(min(high, max(low, rng.gauss(centre[name], LEG2_FUZZY_SIGMA * (high - low)))))
+        for name, (low, high) in LEG2_FUZZY_RANGES_MS.items()
+    }
+
+
+def feed_score(
+    distance_km: float | None,
+    run_time_s: float | None,
+    finished: bool,
+    charge_pct: float | None = None,
+    late_charge_pct: float | None = None,
+) -> float:
+    """A --feed-loop run's score: how far it got (to its first failure when the loop stops on failures) plus half
+    its charge then (the charge trails bank breaks ties between runs stopped in the same place) plus its charge at
+    LEG2_VAULT_REWARD_TIME_S where it lasted that long (runs that do all stop within a few km of the line, and it is
+    that charge that keeps the car at speed to the finish), or for a finish FEED_FINISH_BASE plus 10 per second
+    under FEED_TARGET_S."""
+    if finished and run_time_s is not None:
+        return FEED_FINISH_BASE + (FEED_TARGET_S - run_time_s) * 10.0
+    return float(distance_km or 0.0) + 0.5 * float(charge_pct or 0.0) + float(late_charge_pct or 0.0)
+
+
+def choose_feed_point(rows: list[dict[str, str]], rng: random.Random) -> dict[str, int]:
+    """Timing for the next --feed-loop run (FEED_RANGES_MS). Until FEED_WARMUP scored runs, FEED_EXPLOIT of them
+    sample near the manual runs (FEED_MANUAL_PRIOR; the rest of the point uniform); after that, near one of the
+    FEED_ELITE best of this log. Other runs are uniform. min_jump_lead_ms never exceeds strip_jump_lead_ms."""
+    scored: list[tuple[float, dict[str, float]]] = []
+    for row in rows:
+        try:
+            point = {name: float(row.get(name) or "") for name in FEED_RANGES_MS}
+            scored.append((float(row.get("score") or ""), point))
+        except ValueError:
+            continue
+    uniform = {name: rng.uniform(low, high) for name, (low, high) in FEED_RANGES_MS.items()}
+    if rng.random() >= FEED_EXPLOIT:
+        centre = None
+    elif len(scored) < FEED_WARMUP:
+        centre = {**uniform, **FEED_MANUAL_PRIOR}
+    else:
+        centre = rng.choice(sorted(scored, key=lambda item: item[0], reverse=True)[:FEED_ELITE])[1]
+    if centre is None:
+        point = {name: round(value) for name, value in uniform.items()}
+    else:
+        point = {
+            name: round(min(high, max(low, rng.gauss(centre[name], FEED_SIGMA * (high - low)))))
+            if len(scored) >= FEED_WARMUP or name in FEED_MANUAL_PRIOR else round(uniform[name])
+            for name, (low, high) in FEED_RANGES_MS.items()
+        }
+    point["min_jump_lead_ms"] = min(point["min_jump_lead_ms"], point["strip_jump_lead_ms"])
+    return point
+
+
+def with_feed_point(params: AdvisorParams, point: dict[str, int]) -> AdvisorParams:
+    """`params` with a --feed-loop point's timing and trail choices, and its opening and second-leg vaults each on
+    or off (sharing the point's vault window)."""
+    timing = {field: point[name] / 1000.0 for name, field in FEED_PARAMS.items()}
+    timing["early_trail_value"] = point["early_trail_value_pct"] / 100.0
+    timing["trail_reach_lanes"] = 2 if point["trail_reach_two"] >= 50 else 1
+    from_km = LEG2_VAULT_FROM_KM if point["vault"] >= 50 else None
+    opening_km = FEED_OPENING_KM if point["opening_vault"] >= 50 else None
+    if from_km is None and opening_km is None:
+        return replace(
+            params, **timing, strip_vault_from_km=None, strip_vault_opening_km=None, auto_double_trail=False,
+            strip_vault_pair_gap_s=None,
+        )
+    return replace(
+        params,
+        **timing,
+        strip_vault_from_km=from_km,
+        strip_vault_opening_km=opening_km,
+        auto_double_trail=from_km is not None,
+        auto_trail_from_km=LEG2_VAULT_FROM_KM,
+        auto_trail_jump_lead_s=point["trail_jump_lead_ms"] / 1000.0,
+        strip_vault_pair_gap_s=FEED_PAIR_GAP_S if from_km is not None else None,
+        auto_vault_gap_s=point["vault_arm_ms"] / 1000.0,
+        strip_vault_enter_slack_s=point["vault_enter_slack_ms"] / 1000.0,
+        strip_vault_min_lead_s=point["vault_min_lead_ms"] / 1000.0,
+        strip_vault_land_clear_s=point["vault_land_clear_ms"] / 1000.0,
+        strip_vault_strip_clear_s=point["vault_strip_clear_ms"] / 1000.0,
+    )
+
+
 def load_advisor_params(path: Path, adaptive: bool) -> AdvisorParams:
     """The defaults, with the tuned values (ADVISOR_PARAMS) of the last adaptive run restored within bounds."""
     defaults = AdvisorParams()
@@ -681,6 +943,13 @@ def main() -> int:
     if args.runs < 1:
         print("--runs must be at least 1.", file=sys.stderr)
         return 2
+    if args.manual_only:
+        if args.policy != "heuristic":
+            print("--manual-only needs --policy heuristic (the advisor is never asked for keys).", file=sys.stderr)
+            return 2
+        # Reuses the manual opening (no keys sent) and the manual-vault key logging, without the handover.
+        args.manual_start = True
+        args.manual_vault = True
     if args.manual_start and (args.policy != "heuristic" or args.headless):
         print("--manual-start needs a visible browser and --policy heuristic.", file=sys.stderr)
         return 2
@@ -718,6 +987,21 @@ def main() -> int:
         return 2
     if args.learn_leg2_vault and not args.leg2_vault:
         print("--learn-leg2-vault requires --leg2-vault.", file=sys.stderr)
+        return 2
+    if args.fuzzy_leg2_vault and (not args.leg2_vault or args.learn_leg2_vault):
+        print("--fuzzy-leg2-vault requires --leg2-vault and cannot be combined with --learn-leg2-vault.", file=sys.stderr)
+        return 2
+    if args.feed_loop and (not args.leg2_vault or args.learn_leg2_vault or args.fuzzy_leg2_vault):
+        print(
+            "--feed-loop requires --leg2-vault and cannot be combined with --learn-leg2-vault or --fuzzy-leg2-vault.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.record_video and (not args.telemetry or args.headless):
+        print("--record-video requires --telemetry and a visible browser.", file=sys.stderr)
+        return 2
+    if args.larger_view and args.headless:
+        print("--larger-view needs a visible browser (it maximises the window).", file=sys.stderr)
         return 2
     if (args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault) and (
         not args.manual_trail_assist or not args.telemetry
@@ -902,7 +1186,9 @@ def main() -> int:
         policy_name += "+unattended-vault"
     if params.auto_double_trail:
         policy_name += f"+auto-double-trail-lead{params.auto_trail_jump_lead_s:g}"
-    if args.manual_start:
+    if args.manual_only:
+        policy_name += "+manual-only"
+    elif args.manual_start:
         policy_name += "+manual-start"
     if params.ahead_cone_cost is not None:
         policy_name += f"+ahead-cone{params.ahead_cone_cost:g}"
@@ -933,13 +1219,19 @@ def main() -> int:
     if params.strip_trail_only:
         policy_name += "+strips-trails-only"
     if args.leg2_vault:
-        policy_name += "+leg2-vault" + ("-learned" if args.learn_leg2_vault else "")
+        policy_name += "+leg2-vault" + (
+            "-learned" if args.learn_leg2_vault else "-fuzzy" if args.fuzzy_leg2_vault else ""
+        )
+    if args.feed_loop:
+        policy_name += "+feed-loop"
+    config.use_view(larger=args.larger_view)
     env = BrowserRacingEnv(
         allow_live_runs=True,
         max_live_runs=args.runs,
         headless=args.headless,
         stop_before_end=args.stop_before_end,
         stop_on_hit=args.stop_on_hit,
+        stop_at_last_hit=args.stop_at_last_hit,
         stop_on_missed_strip=args.stop_on_missed_strip,
         stop_on_strip_warning=args.stop_on_strip_warning,
         recorder=RunRecorder() if args.telemetry else None,
@@ -953,7 +1245,10 @@ def main() -> int:
             args.quick_strip_keys or args.quick_trail_crossing or args.single_strip_vault or args.leg2_vault
         ),
         manual_start=args.manual_start,
+        manual_only=args.manual_only,
         restart_in_page=args.restart_in_page,
+        record_video_dir=VIDEO_DIR if args.record_video else None,
+        larger_view=args.larger_view,
     )
     if args.hard_stop_s:
         print(f"Hard stop: a run still going when its HUD timer reaches {args.hard_stop_s:g} s is closed unfinished.")
@@ -973,7 +1268,10 @@ def main() -> int:
             "only 0.10 s or more before the next cone there; "
             + (
                 f"from {LEG2_VAULT_FROM_KM:g} km only, a post-strip jump with a rival beside it also vaults that "
-                "rival, never with another strip in sight."
+                + (
+                    "rival, with a vault window sampled run by run (a strip in sight is allowed if far enough)."
+                    if args.fuzzy_leg2_vault else "rival, never with another strip in sight."
+                )
                 if args.leg2_vault else "it makes no vaults."
             ),
             flush=True,
@@ -985,7 +1283,9 @@ def main() -> int:
                if args.manual_trail_assist else ". ")
             + "Where the car lands is read off the camera."
         )
-    if args.manual_start:
+    if args.manual_only:
+        print("Manual only: you drive every run; nothing is sent to the game and H never hands over.")
+    elif args.manual_start:
         print("Manual opening: drive yourself; press H after your third vault and landing to hand over.")
     if args.manual_trail_assist and not args.unattended_vault:
         print(
@@ -1019,6 +1319,7 @@ def main() -> int:
             "manual double-trail control is unchanged. Actual timing is recorded.", flush=True,
         )
     best_time: float | None = None
+    fuzzy_rng = random.Random()
     consecutive_errors = 0
     try:
         for run in range(1, args.runs + 1):
@@ -1057,6 +1358,36 @@ def main() -> int:
                 print(f"Run {run}: leg-2 vault {label}", flush=True)
                 if env.recorder is not None:
                     env.recorder.event(f"leg2 vault arm {leg2_arm} ms")
+            fuzzy_point: dict[str, int] = {}
+            if args.fuzzy_leg2_vault:
+                fuzzy_point = choose_leg2_vault_fuzzy(load_leg2_vault_rows(LEG2_VAULT_LOG), fuzzy_rng)
+                leg2_arm = fuzzy_point["arm_ms"]
+                advisor.params = replace(
+                    advisor.params,
+                    strip_vault_from_km=LEG2_VAULT_FROM_KM,
+                    auto_vault_gap_s=leg2_arm / 1000.0,
+                    strip_vault_enter_slack_s=fuzzy_point["enter_slack_ms"] / 1000.0,
+                    strip_vault_min_lead_s=fuzzy_point["min_lead_ms"] / 1000.0,
+                    strip_vault_land_clear_s=fuzzy_point["land_clear_ms"] / 1000.0,
+                    strip_vault_strip_clear_s=fuzzy_point["strip_clear_ms"] / 1000.0,
+                )
+                window = ", ".join(f"{name}={value}" for name, value in fuzzy_point.items())
+                print(f"Run {run}: fuzzy leg-2 vault window {window}", flush=True)
+                if env.recorder is not None:
+                    env.recorder.event(f"leg2 fuzzy vault {window}")
+            feed_point: dict[str, int] = {}
+            if args.feed_loop:
+                feed_point = choose_feed_point(load_leg2_vault_rows(FEED_LOG), fuzzy_rng)
+                advisor.params = with_feed_point(advisor.params, feed_point)
+                if feed_point["vault"] >= 50:
+                    leg2_arm = feed_point["vault_arm_ms"]
+                    fuzzy_point = {name: feed_point[f"vault_{name}"] for name in LEG2_FUZZY_RANGES_MS}
+                else:
+                    leg2_arm = 0
+                point = ", ".join(f"{name}={value}" for name, value in feed_point.items())
+                print(f"Run {run}: feed point {point}", flush=True)
+                if env.recorder is not None:
+                    env.recorder.event(f"feed point {point}")
             reached_leg2, leg2_charge, leg2_charge_seen, vaults = False, None, False, 0
             advisor.reset()
             metrics = DrivingMetrics()
@@ -1090,6 +1421,8 @@ def main() -> int:
                         vaults += 1
                     if advisor.note and env.recorder is not None:
                         env.recorder.event(advisor.note)
+                    if advisor.note == "strip emergency jump" and action == JUMP:
+                        env.excuse_strip_warning()
                 obs, reward, terminated, truncated, info = env.step(
                     int(action), press_delay_s, key_gap_s, observation_delay_s=observation_delay_s,
                     fast_actions=fast_actions, fast_gap_s=fast_gap_s,
@@ -1179,6 +1512,7 @@ def main() -> int:
                 best_time = info["run_time_s"] if best_time is None else min(best_time, info["run_time_s"])
             if args.leg2_vault and "error" not in info:
                 leg2_reward = leg2_vault_reward(reached_leg2, leg2_charge)
+                checks = "; ".join(f"{name}={count}" for name, count in sorted(advisor.vault_checks.items()))
                 append_log(
                     LEG2_VAULT_LOG,
                     {
@@ -1186,13 +1520,40 @@ def main() -> int:
                         "distance_km": info["distance_km"], "run_time_s": info["run_time_s"],
                         "reached_leg2": reached_leg2, "charge_at_124_5_s": leg2_charge, "vaults": vaults,
                         "reward": "" if leg2_reward is None else leg2_reward,
+                        "enter_slack_ms": fuzzy_point.get("enter_slack_ms", ""),
+                        "land_clear_ms": fuzzy_point.get("land_clear_ms", ""),
+                        "strip_clear_ms": fuzzy_point.get("strip_clear_ms", ""),
+                        "vault_checks": checks,
+                        "min_lead_ms": fuzzy_point.get("min_lead_ms", ""),
                     },
                     LEG2_VAULT_FIELDS,
                 )
                 print(
                     f"Leg-2 vault: arm {leg2_arm} ms, {vaults} vault(s), charge at "
-                    f"{LEG2_VAULT_REWARD_TIME_S:g} s {leg2_charge}, reward {leg2_reward}", flush=True,
+                    f"{LEG2_VAULT_REWARD_TIME_S:g} s {leg2_charge}, reward {leg2_reward}; checks: {checks or 'none'}",
+                    flush=True,
                 )
+            if args.feed_loop and "error" not in info:
+                hud_end = env.hud_state
+                charge_end = None if hud_end is None else (
+                    hud_end.charge_fine_pct if hud_end.charge_fine_pct is not None else hud_end.charge_pct
+                )
+                score = feed_score(
+                    info["distance_km"], info["run_time_s"], bool(info["finished"]), charge_end,
+                    late_charge_pct=leg2_charge,
+                )
+                append_log(
+                    FEED_LOG,
+                    {
+                        "timestamp": timestamp, "run": run, "outcome": outcome, "distance_km": info["distance_km"],
+                        "run_time_s": info["run_time_s"], "finished": bool(info["finished"]),
+                        "score": round(score, 2), "vaults": vaults, **feed_point,
+                    },
+                    FEED_FIELDS,
+                )
+                rows = load_leg2_vault_rows(FEED_LOG)
+                best = max((float(row["score"]) for row in rows if row.get("score")), default=score)
+                print(f"Feed: score {score:.1f} (best of {len(rows)} logged runs: {best:.1f})", flush=True)
             print(
                 f"Run {run}: {outcome}, distance={info['distance_km']} km, "
                 f"time={info['run_time_s']} s, reward={total_reward:.2f}"

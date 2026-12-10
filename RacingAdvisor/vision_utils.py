@@ -160,6 +160,10 @@ OBSERVE_SCRIPT = (
         }
         lanes.rowWhite = rowWhite;
         lanes.rowSamples = cols;
+        // Dividers are found in background rows; the track canvas can be a different height (e.g. a resized
+        // manual window gave 554 vs 396), so scale lane bands by the background's height.
+        lanes.trackHeight = track.height;
+        lanes.canvasHeight = background.height;
       }
     }
   } catch (error) {
